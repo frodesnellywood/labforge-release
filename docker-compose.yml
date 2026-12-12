@@ -21,11 +21,14 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3001
+      MAIL_SMTP_PORT: '2525'
       DATABASE_URL: postgres://labforge:${POSTGRES_PASSWORD}@db:5432/labforge
     volumes:
       - ./secrets:/run/secrets:ro
       - ./update:/data/update
       - apidata:/data
+    ports:
+      - '2525:2525'
 
   web:
     image: ${WEB_IMAGE:?}
@@ -58,6 +61,20 @@ services:
       HOST_HEADER: X-Forwarded-Host
     ports:
       - '3002:3000'
+
+  # Takes only «send this e-mail» from your services. Publish this one if they are elsewhere.
+  mail:
+    image: ${WEB_IMAGE:?}
+    restart: unless-stopped
+    depends_on: [api]
+    environment:
+      MAIL_ONLY: '1'
+      API_URL: http://api:3001
+      BODY_SIZE_LIMIT: 4M
+      ADDRESS_HEADER: X-Forwarded-For
+      XFF_DEPTH: '1'
+    ports:
+      - '3003:3000'
 
   # HTTPS with a public certificate, for installations without their own reverse proxy.
   caddy:

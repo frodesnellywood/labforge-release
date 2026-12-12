@@ -47,9 +47,14 @@ IP=""; for _ in $(seq 60); do IP=$(pct exec "$VMID" -- hostname -I 2>/dev/null |
 [ -n "$IP" ] || die "containeren fikk ingen IP-adresse"
 
 echo "== API-tilgang"
-pveum role add LabforgeRead -privs "Sys.Audit VM.Audit VM.GuestAgent.Audit Datastore.Audit Pool.Audit SDN.Audit" 2>/dev/null || true
-pveum role add LabforgeManage -privs "Datastore.AllocateSpace Datastore.AllocateTemplate Datastore.Audit Pool.Audit SDN.Use VM.Allocate VM.Audit VM.Backup VM.Config.CDROM VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network VM.Config.Options VM.Console VM.GuestAgent.Audit VM.PowerMgmt VM.Snapshot VM.Snapshot.Rollback" 2>/dev/null || true
+# Proxmox 8 calls the guest agent privilege VM.Monitor; 9 renamed it.
+GA=VM.GuestAgent.Audit
+case "$(pveversion)" in pve-manager/8.*) GA=VM.Monitor ;; esac
+role() { pveum role add "$1" -privs "$2" >/dev/null 2>&1 || pveum role modify "$1" -privs "$2"; }
+role LabforgeRead "Sys.Audit VM.Audit $GA Datastore.Audit Pool.Audit SDN.Audit"
+role LabforgeManage "Datastore.AllocateSpace Datastore.AllocateTemplate Datastore.Audit Pool.Audit SDN.Use VM.Allocate VM.Audit VM.Backup VM.Config.CDROM VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network VM.Config.Options VM.Console $GA VM.PowerMgmt VM.Snapshot VM.Snapshot.Rollback"
 pveum user add labforge@pve --comment "labforge API" 2>/dev/null || true
+pveum user token remove labforge@pve "api$VMID" >/dev/null 2>&1 || true   # left by an interrupted run
 TOKEN=$(pveum user token add labforge@pve "api$VMID" --privsep 1 --output-format json | grep -o '"value":"[^"]*"' | cut -d'"' -f4)
 [ -n "$TOKEN" ] || die "fikk ikke API-nøkkel"
 grant() { pveum acl modify "$1" --roles "$2" --users labforge@pve; pveum acl modify "$1" --roles "$2" --tokens "labforge@pve!api$VMID"; }
@@ -63,7 +68,7 @@ for k in pve_ed25519 apps_ed25519; do ssh-keygen -q -t ed25519 -N "" -C "labforg
 install -m 0750 -o root -g root "$WORK/labforge-pve" /usr/local/sbin/labforge-pve
 printf '#!/bin/sh\nexec sudo -n /usr/local/sbin/labforge-pve "$SSH_ORIGINAL_COMMAND"\n' > /usr/local/bin/labforge-pve-ssh
 chmod 0755 /usr/local/bin/labforge-pve-ssh
-command -v sudo >/dev/null || apt-get install -y -qq sudo
+command -v sudo >/dev/null || { apt-get update -qq || true; apt-get install -y -qq sudo; }
 id lfpve >/dev/null 2>&1 || useradd --system --create-home --home-dir /home/lfpve --shell /bin/sh lfpve
 passwd -l lfpve >/dev/null
 install -d -m 0700 -o lfpve -g lfpve /home/lfpve/.ssh
