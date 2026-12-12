@@ -136,10 +136,12 @@ rm /etc/sudoers.d/labforge-pve /usr/local/sbin/labforge-pve /usr/local/bin/labfo
 Har du installert tjenester fra labforge, ligger de i poolen `labforge` og må fjernes for seg.
 
 ## Begrensninger
-- Egne adresser til tjenestene (`navn.apps.dittdomene.no`) krever en nginx-proxy med labforge sin
-  hjelper og DNS hos Domeneshop. Uten dette når du tjenestene på IP-adressen, og dashbord-tjenesten
-  kan ikke legges til.
-- «Create an app» krever både proxyen og et GitHub-token.
+- Bare labforge selv får HTTPS-adresse. Egne adresser til tjenestene (`navn.apps.dittdomene.no`) og
+  DNS-siden støttes ikke i denne utgaven. Du når tjenestene på IP-adressen hjemme. Tjenester som krever
+  HTTPS (f.eks. Vaultwarden) virker derfor ikke ennå, og dashbord-tjenesten kan ikke legges til.
+- Backup settes ikke opp av seg selv. Lag en jobb under **Backup**, helst mot en annen disk eller en
+  Proxmox Backup Server på en annen maskin.
+- «Create an app» (egne apper fra GitHub) støttes ikke i denne utgaven.
 - Linux-servere (VM) krever at *Snippets* er slått på for lageret `local`.
 
 Vilkår: se [LICENSE.md](LICENSE.md).
