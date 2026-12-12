@@ -1,5 +1,15 @@
 # Endringslogg
 
+## 1.2.0 – 2026-12-12
+
+Nytt
+- Egne adresser uten nginx: labforge har nå sin egen webserver. Hver tjeneste du installerer får sin egen HTTPS-adresse med sertifikat. Pek `*.apps.dittdomene.no` til samme adresse som labforge.
+- Installasjonen kan sette opp nattlig backup, og slår på det Linux-servere trenger.
+- Installasjonen virker nå også på Proxmox 8.
+
+Merk for deg som har installert før
+- Den innebygde webserveren følger med nye installasjoner. En vanlig oppdatering slår den ikke på.
+
 ## 1.1.0 – 2026-12-12
 
 Nytt
