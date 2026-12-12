@@ -1,5 +1,19 @@
 # Endringslogg
 
+## 1.1.0 – 2026-12-12
+
+Nytt
+- E-post: send e-post fra tjenestene dine gjennom egen Microsoft 365, i stedet for Sendgrid. Veiviseren under Innstillinger → E-post hjelper med oppsettet hos Microsoft og i DNS, og tester hvert steg. Tjenester kan bruke Sendgrid-bibliotekene eller SMTP.
+- Utstyr: under Nettverk velger du hva slags nettverksutstyr du har. Uten UniFi skjules UniFi i menyen og på dashbordet.
+- Varsler: en veiviser setter opp ntfy på telefonen og sender et testvarsel.
+
+Forbedret
+- Innloggingssiden er sentrert og ryddigere.
+- Plattform-siden er ryddigere, med knappene samlet i faste kolonner.
+
+Merk for deg som har installert før
+- E-post trenger en ny tjeneste i `docker-compose.yml`, som ikke kommer med en vanlig oppdatering.
+
 ## 1.0.0 – 2026-12-12
 
-Første versjon.
+First edition
