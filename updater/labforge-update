@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""labforge-update: installs a published version. Runs as root on the labforge server when the
+portal leaves a request. It trusts nothing from the portal: the request must carry the publisher's
+signature, the images must be the publisher's own, and the version must be newer than the running one."""
+import base64
+import datetime
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+HOME = os.environ.get('LABFORGE_HOME', '/opt/labforge')
+VERSION_RE = re.compile(r'^\d{1,4}\.\d{1,4}\.\d{1,4}$')
+
+
+class Fail(Exception):
+    pass
+
+
+def read_env(path):
+    with open(path) as f:
+        return dict(line.rstrip('\n').split('=', 1) for line in f if '=' in line and not line.startswith('#'))
+
+
+def write_env(path, values):
+    with open(path) as f:
+        lines = f.read().splitlines()
+    left = dict(values)
+    lines = [f"{k}={left.pop(k)}" if (k := line.split('=', 1)[0]) in left else line for line in lines]
+    lines += [f'{k}={v}' for k, v in left.items()]
+    tmp = path + '.tmp'
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.replace(tmp, path)
+
+
+def unb64(s):
+    return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+
+
+def verified_payload(request, public_key):
+    with tempfile.TemporaryDirectory() as d:
+        data, sig = os.path.join(d, 'data'), os.path.join(d, 'sig')
+        with open(data, 'wb') as f:
+            f.write(unb64(request['payload']))
+        with open(sig, 'wb') as f:
+            f.write(unb64(request['signature']))
+        r = subprocess.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-inkey', public_key, '-rawin',
+                            '-in', data, '-sigfile', sig], capture_output=True)
+        if r.returncode != 0:
+            raise Fail('the signature does not match')
+        with open(data, 'rb') as f:
+            return json.load(f)
+
+
+def newer(a, b):
+    return tuple(map(int, a.split('.'))) > tuple(map(int, b.split('.')))
+
+
+def pick(request, payload, env):
+    version, current = str(request.get('version', '')), env.get('VERSION', '0.0.0')
+    rel = next((r for r in payload.get('releases', []) if r.get('version') == version), None)
+    if not rel or not VERSION_RE.fullmatch(version):
+        raise Fail('unknown version')
+    if not newer(version, current):
+        raise Fail(f'{version} is not newer than {current}')
+    owner = env.get('IMAGE_OWNER', '')
+    for key, name in (('apiImage', 'api'), ('webImage', 'web')):
+        if not re.fullmatch(rf'ghcr\.io/{re.escape(owner)}/labforge-{name}@sha256:[0-9a-f]{{64}}', str(rel.get(key, ''))):
+            raise Fail('the image does not belong to the publisher')
+    return rel
+
+
+def compose(*args, **kw):
+    r = subprocess.run(['docker', 'compose', *args], cwd=HOME, capture_output=True, **kw)
+    if r.returncode != 0:
+        raise Fail(f"docker compose {args[0]} failed: {r.stderr.decode(errors='replace')[-300:]}")
+    return r.stdout
+
+
+def healthy(tries=60, base='http://127.0.0.1:3000'):
+    """Both the portal and, through it, the API must answer."""
+    def ok(path):
+        request = urllib.request.Request(base + path, headers={'X-Forwarded-For': '127.0.0.1'})
+        with urllib.request.urlopen(request, timeout=5) as r:
+            return r.status == 200
+
+    for _ in range(tries):
+        try:
+            if ok('/login') and ok('/api/health'):
+                return True
+        except OSError:
+            pass
+        time.sleep(3)
+    return False
+
+
+def status(state, version, message):
+    path = os.path.join(HOME, 'update', 'status.json')
+    # The portal can write in this folder: never write through a link it may have planted.
+    try:
+        os.remove(path + '.tmp')
+    except FileNotFoundError:
+        pass
+    fd = os.open(path + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, 'w') as f:
+        os.fchmod(f.fileno(), 0o644)
+        json.dump({'state': state, 'version': version, 'message': message,
+                   'at': datetime.datetime.now(datetime.timezone.utc).isoformat()}, f)
+    os.replace(path + '.tmp', path)
+
+
+def update():
+    path = os.path.join(HOME, 'update', 'request.json')
+    # The folder is writable by the portal: no following links, and only an ordinary file is read.
+    info = os.lstat(path)
+    if stat.S_ISDIR(info.st_mode):
+        os.rename(path, f'{path}.rejected-{int(time.time())}')
+        return 1
+    if not stat.S_ISREG(info.st_mode):
+        os.remove(path)
+        return 1
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+        raw = f.read(2_000_001)
+    os.remove(path)
+    version = ''
+    try:
+        if len(raw) > 2_000_000:
+            raise Fail('request too large')
+        request = json.loads(raw)
+        version = str(request.get('version', ''))[:20]
+        env_path = os.path.join(HOME, '.env')
+        env = read_env(env_path)
+        rel = pick(request, verified_payload(request, os.path.join(HOME, 'release.pub')), env)
+        status('running', version, 'Tar sikkerhetskopi av databasen')
+        os.makedirs(os.path.join(HOME, 'backups'), exist_ok=True)
+        dump = compose('exec', '-T', 'db', 'pg_dump', '-Fc', '-U', 'labforge', 'labforge')
+        with open(os.open(os.path.join(HOME, 'backups', f'db-before-{version}.dump'),
+                          os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as f:
+            f.write(dump)
+        before = {k: env.get(k, '') for k in ('API_IMAGE', 'WEB_IMAGE', 'VERSION')}
+        status('running', version, 'Laster ned og starter ny versjon')
+        write_env(env_path, {'API_IMAGE': rel['apiImage'], 'WEB_IMAGE': rel['webImage'], 'VERSION': version})
+        try:
+            compose('pull', 'api', 'web', 'dashboard', timeout=1800)
+            compose('up', '-d', timeout=600)
+            if not healthy():
+                raise Fail('the new version did not answer')
+        except (Fail, subprocess.TimeoutExpired) as e:
+            write_env(env_path, before)
+            compose('up', '-d', timeout=600)
+            raise Fail(f'{e}. The previous version is running again')
+        status('ok', version, 'Oppdatert')
+    except Fail as e:
+        status('failed', version, str(e))
+        return 1
+    except Exception as e:  # never leave the portal waiting
+        status('failed', version, f'internal error: {type(e).__name__}')
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(update())

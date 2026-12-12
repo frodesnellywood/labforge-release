@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+"""labforge-pve: restricted helper on the Proxmox host. Runs as root via sudo from a forced SSH command.
+
+It can do a few fixed things, limited to guests in the `labforge` pool (the agent install also to AGENT_EXTRA):
+  adopt/release  add or remove a guest from the pool (so labforge's API token can manage it)
+  install-wazuh-agent  run ONE fixed script inside a pool guest that installs the Wazuh agent
+  vm-template/vm-create  build a cloud-init Linux template (fixed images) and clone VMs from it into the pool
+It cannot run arbitrary commands on the host and cannot delete anything.
+
+Host maintenance (no arguments except where shown), all fixed commands:
+  host-status | host-apt-update | host-upgrade-start | host-upgrade-status | install-host-agent MANAGER_IP VERSION NAME
+
+Host power: host-power reboot|shutdown (refused while an upgrade or backup runs; fires after 10 s so the answer gets out)
+
+Backup listing (read-only): backup-index
+Backup jobs (args as base64 JSON, whitelisted keys): backup-job-create B64 | backup-job-update ID B64 |
+  backup-job-delete ID (labforge jobs only) | backup-job-run ID | backup-guest-start VMID STORAGE | backup-status KEY [OFFSET]
+Data disks (read-only): datadisk-usage  (usage of the ZFS mount points of containers, and the pools they live in)
+Frigate (read-only): frigate-status VMID  (camera statistics, storage per camera and error counts from the last 24 h;
+  never returns config values or log lines, which contain camera passwords)
+Frigate setup: frigate-config-get VMID (the raw config, WITH camera passwords; the labforge API masks them before the
+  browser sees anything) | frigate-config-save VMID B64 (Frigate validates it, saves and restarts)
+Frigate memory: frigate-mem VMID | frigate-mem-set VMID CACHE_MB SHM_MB  (only the two sizes in the compose file)
+Guest package status (read-only): guest-pkg-status VMID
+Guest patching: guest-upgrade-start VMID [PACKAGE] | guest-upgrade-status VMID [OFFSET] | guest-upgrade VMID [PACKAGE] (synchronous)  (apt upgrade, or only one package, inside a pool guest)
+
+Windows agent template: windows-agent-prep | windows-agent-status | windows-agent-seal  (clone of the manual template, never changes it)
+Nextcloud data copy: nc-backup VMID | nc-backup-status VMID  (ZFS snapshot of the data mountpoint, replicated to another pool)
+Servers: vm-template OS | vm-create B64 | vm-clone-windows B64  (full clone of one of the fixed Windows templates; the template is never changed)   (OS is one of TEMPLATES; the JSON spec is validated, see vm_create)
+
+Commands: adopt VMID | release VMID | install-wazuh-agent VMID MANAGER_IP VERSION NAME
+"""
+import base64
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+POOL = 'labforge'
+
+
+def settings(path='/etc/labforge-pve.json'):
+    """Per-installation values, written by root. Without the file the original setup applies."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+# Critical guests that stay outside the pool (labforge cannot manage them) but should still be monitored.
+AGENT_EXTRA = set(settings().get('agentExtra', [100, 112]))
+VMID_RE = re.compile(r'^[1-9][0-9]{2,8}$')
+
+
+class Fail(Exception):
+    pass
+
+
+def out(obj, code=0):
+    print(json.dumps(obj))
+    sys.exit(code)
+
+
+def run(cmd, timeout=60, input=None):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input)
+
+
+def find_guest(vmid):
+    r = run(['pvesh', 'get', '/cluster/resources', '--type', 'vm', '--output-format', 'json'])
+    if r.returncode != 0:
+        raise Fail('cannot list guests')
+    g = next((x for x in json.loads(r.stdout) if x.get('vmid') == vmid), None)
+    if not g:
+        raise Fail('guest not found')
+    return g
+
+
+def parse_vmid(s):
+    if not VMID_RE.fullmatch(s):
+        raise Fail('invalid vmid')
+    return int(s)
+
+
+def adopt(arg):
+    vmid = parse_vmid(arg)
+    g = find_guest(vmid)
+    if g.get('template'):
+        raise Fail('templates cannot be adopted')
+    if g.get('pool') == POOL:
+        return {'vmid': vmid, 'name': g.get('name'), 'already': True}
+    if g.get('pool'):
+        raise Fail(f"guest already belongs to pool {g['pool']!r}")
+    r = run(['pvesh', 'set', f'/pools/{POOL}', '--vms', str(vmid)])
+    if r.returncode != 0:
+        raise Fail('proxmox refused: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'vmid': vmid, 'name': g.get('name'), 'already': False}
+
+
+def release(arg):
+    vmid = parse_vmid(arg)
+    g = find_guest(vmid)
+    if g.get('pool') != POOL:
+        raise Fail('guest is not in the labforge pool')
+    r = run(['pvesh', 'set', f'/pools/{POOL}', '--vms', str(vmid), '--delete', '1'])
+    if r.returncode != 0:
+        raise Fail('proxmox refused: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'vmid': vmid, 'name': g.get('name')}
+
+
+AGENT_SCRIPT = r"""set -eu
+export DEBIAN_FRONTEND=noninteractive
+command -v apt-get >/dev/null || { echo "unsupported: needs a Debian/Ubuntu guest"; exit 3; }
+if dpkg -s wazuh-agent >/dev/null 2>&1; then systemctl enable --now wazuh-agent >/dev/null 2>&1 || true; echo already-installed; exit 0; fi
+apt-get update -qq
+apt-get install -y -qq gnupg curl ca-certificates >/dev/null
+curl -fsS https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --no-default-keyring --keyring gnupg-ring:/usr/share/keyrings/wazuh.gpg --import 2>/dev/null
+chmod 644 /usr/share/keyrings/wazuh.gpg
+echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" > /etc/apt/sources.list.d/wazuh.list
+apt-get update -qq
+apt-get install -y -qq "wazuh-agent=${WAZUH_VER}-*" >/dev/null
+systemctl daemon-reload
+systemctl enable --now wazuh-agent >/dev/null 2>&1
+echo installed
+"""
+IP_RE = re.compile(r'^(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})$')
+VER_RE = re.compile(r'^\d{1,2}\.\d{1,2}\.\d{1,2}$')
+NAME_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,39}$')
+
+
+def install_wazuh_agent(vmid_s, manager, version, name):
+    vmid = parse_vmid(vmid_s)
+    if not IP_RE.fullmatch(manager) or not VER_RE.fullmatch(version) or not NAME_RE.fullmatch(name):
+        raise Fail('invalid manager, version or name')
+    g = find_guest(vmid)
+    if g.get('template') or (g.get('pool') != POOL and vmid not in AGENT_EXTRA):
+        raise Fail('guest is not in the labforge pool')
+    if g.get('status') != 'running':
+        raise Fail('guest is not running')
+    env = ['env', f'WAZUH_MANAGER={manager}', f'WAZUH_AGENT_NAME={name}', f'WAZUH_VER={version}']
+    if g.get('type') == 'lxc':
+        r = run(['pct', 'exec', str(vmid), '--'] + env + ['bash', '-c', AGENT_SCRIPT], timeout=900)
+        code, text = r.returncode, (r.stdout.strip() or r.stderr.strip())
+    else:
+        r = run(['qm', 'guest', 'exec', str(vmid), '--timeout', '900', '--'] + env + ['bash', '-c', AGENT_SCRIPT], timeout=930)
+        if r.returncode != 0:
+            raise Fail('guest agent not available: ' + (r.stderr or r.stdout).strip()[-150:])
+        j = json.loads(r.stdout or '{}')
+        code, text = j.get('exitcode', 1), (j.get('out-data', '') + j.get('err-data', '')).strip()
+    if code != 0:
+        raise Fail(f'install failed ({code}): ' + text[-200:])
+    return {'vmid': vmid, 'result': text.splitlines()[-1] if text else 'ok'}
+
+
+UPGRADE_SCRIPT = r"""set -eu
+export DEBIAN_FRONTEND=noninteractive
+command -v apt-get >/dev/null || { echo "unsupported: needs a Debian/Ubuntu guest"; exit 3; }
+echo "== Henter pakkelister"
+apt-get update -o Dpkg::Progress-Fancy=0
+echo "== Oppgraderer"
+if [ -n "${UPGRADE_PKG:-}" ]; then
+  apt-get install -y --only-upgrade -o Dpkg::Options::=--force-confold -o Dpkg::Progress-Fancy=0 "$UPGRADE_PKG"
+else
+  apt-get upgrade -y -o Dpkg::Options::=--force-confold -o Dpkg::Progress-Fancy=0
+fi
+if systemctl is-active --quiet wazuh-agent 2>/dev/null; then echo "== Starter Wazuh-agenten på nytt for ny inventarskanning"; systemctl restart wazuh-agent || true; fi
+if [ -f /var/run/reboot-required ]; then echo upgraded-reboot-required; else echo upgraded; fi
+"""
+STATUS_SCRIPT = r"""set -u
+command -v dpkg-query >/dev/null || { echo "== unsupported"; exit 0; }
+if [ -z "$(find /var/lib/apt/lists -maxdepth 1 -type f -mmin -360 2>/dev/null | head -1)" ]; then apt-get update -qq >/dev/null 2>&1 || true; fi
+echo "== installed"
+dpkg-query -W -f='${Package}\t${Version}\n'
+echo "== upgradable"
+apt list --upgradable 2>/dev/null | tail -n +2 | awk '{print $1"\t"$2}'
+echo "== reboot"
+if [ -f /var/run/reboot-required ]; then echo yes; else echo no; fi
+"""
+
+
+def parse_pkg_status(text):
+    sec, out = None, {'installed': {}, 'upgradable': {}, 'reboot': False, 'unsupported': False}
+    for line in text.splitlines():
+        if line.startswith('== '):
+            sec = line[3:].strip()
+            if sec == 'unsupported':
+                out['unsupported'] = True
+            continue
+        if sec in ('installed', 'upgradable') and '\t' in line:
+            name, ver = line.split('\t', 1)
+            out[sec][name.split('/')[0].split(':')[0] if sec == 'upgradable' else name] = ver.strip()
+        elif sec == 'reboot':
+            out['reboot'] = line.strip() == 'yes'
+    return out
+
+
+def guest_pkg_status(vmid_s):
+    """Read-only: installed versions, what apt could upgrade, and whether a reboot is pending."""
+    vmid = parse_vmid(vmid_s)
+    g = find_guest(vmid)
+    if g.get('template') or (g.get('pool') != POOL and vmid not in AGENT_EXTRA):
+        raise Fail('guest is not in the labforge pool')
+    if g.get('status') != 'running':
+        raise Fail('guest is not running')
+    if g.get('type') == 'lxc':
+        r = run(['pct', 'exec', str(vmid), '--', 'bash', '-c', STATUS_SCRIPT], timeout=180)
+        code, text = r.returncode, r.stdout
+    else:
+        r = run(['qm', 'guest', 'exec', str(vmid), '--timeout', '170', '--', 'bash', '-c', STATUS_SCRIPT], timeout=190)
+        if r.returncode != 0:
+            raise Fail('guest agent not available')
+        j = json.loads(r.stdout or '{}')
+        code, text = j.get('exitcode', 1), j.get('out-data', '')
+    if code != 0:
+        raise Fail(f'status failed ({code})')
+    return parse_pkg_status(text)
+
+
+PKG_RE = re.compile(r'^[a-z0-9][a-z0-9+.\-]{0,99}$')
+
+
+def guest_upgrade(vmid_s, pkg=''):
+    vmid = parse_vmid(vmid_s)
+    if pkg and not PKG_RE.fullmatch(pkg):
+        raise Fail('invalid package name')
+    g = find_guest(vmid)
+    if g.get('template') or (g.get('pool') != POOL and vmid not in AGENT_EXTRA):
+        raise Fail('guest is not in the labforge pool')
+    if g.get('status') != 'running':
+        raise Fail('guest is not running')
+    env = ['env', f'UPGRADE_PKG={pkg}']
+    if g.get('type') == 'lxc':
+        r = run(['pct', 'exec', str(vmid), '--'] + env + ['bash', '-c', UPGRADE_SCRIPT], timeout=1500)
+        code, text = r.returncode, (r.stdout.strip() or r.stderr.strip())
+    else:
+        r = run(['qm', 'guest', 'exec', str(vmid), '--timeout', '1500', '--'] + env + ['bash', '-c', UPGRADE_SCRIPT], timeout=1530)
+        if r.returncode != 0:
+            raise Fail('guest agent not available: ' + (r.stderr or r.stdout).strip()[-150:])
+        j = json.loads(r.stdout or '{}')
+        code, text = j.get('exitcode', 1), (j.get('out-data', '') + j.get('err-data', '')).strip()
+    if code != 0:
+        raise Fail(f'upgrade failed ({code}): ' + text[-200:])
+    return {'vmid': vmid, 'result': text.splitlines()[-1] if text else 'ok'}
+
+
+GUPG_RUN = r'''LF_SCRIPT=$(cat <<'LF_EOF'
+__SCRIPT__
+LF_EOF
+)
+if [ "$LF_TYPE" = lxc ]; then
+  pct exec "$LF_VMID" -- env UPGRADE_PKG="$LF_PKG" bash -c "$LF_SCRIPT"
+else
+  /usr/local/sbin/labforge-pve guest-upgrade "$LF_VMID" $LF_PKG
+fi
+echo "LF_EXIT=$?"'''.replace('__SCRIPT__', UPGRADE_SCRIPT.strip())
+
+
+def gupg_unit(vmid):
+    return f'labforge-gupg-{vmid}'
+
+
+def gupg_log(vmid):
+    return f'/var/log/labforge-gupg-{vmid}.log'
+
+
+def guest_upgrade_status(vmid_s, offset_s='0'):
+    """Status plus the log from a byte offset (so a caller can stream without re-reading), and the next offset."""
+    vmid = parse_vmid(vmid_s)
+    if not re.fullmatch(r'[0-9]{1,9}', offset_s):
+        raise Fail('invalid offset')
+    offset = int(offset_s)
+    st = run(['systemctl', 'is-active', gupg_unit(vmid)]).stdout.strip()
+    try:
+        with open(gupg_log(vmid), 'rb') as f:
+            data = f.read()
+    except OSError:
+        data = b''
+    chunk = data[offset:offset + 20000]
+    m = re.search(rb'LF_EXIT=(\d+)\s*$', data)
+    return {'active': st in ('active', 'activating'), 'exitCode': int(m.group(1)) if m else None,
+            'log': chunk.decode('utf-8', 'replace'), 'next': offset + len(chunk)}
+
+
+def guest_upgrade_start(vmid_s, pkg=''):
+    """Runs the guest upgrade as a systemd unit that logs to a file, so progress can be followed and it survives restarts."""
+    vmid = parse_vmid(vmid_s)
+    if pkg and not PKG_RE.fullmatch(pkg):
+        raise Fail('invalid package name')
+    g = find_guest(vmid)
+    if g.get('template') or (g.get('pool') != POOL and vmid not in AGENT_EXTRA):
+        raise Fail('guest is not in the labforge pool')
+    if g.get('status') != 'running':
+        raise Fail('guest is not running')
+    if guest_upgrade_status(vmid_s)['active']:
+        raise Fail('an upgrade is already running on this guest')
+    open(gupg_log(vmid), 'w').close()
+    r = run(['systemd-run', '--unit', gupg_unit(vmid), '--collect',
+             '--property=StandardOutput=append:' + gupg_log(vmid), '--property=StandardError=append:' + gupg_log(vmid),
+             '--setenv=LF_VMID=' + str(vmid), '--setenv=LF_PKG=' + pkg, '--setenv=LF_TYPE=' + str(g.get('type')),
+             'bash', '-c', GUPG_RUN])
+    if r.returncode != 0:
+        raise Fail('could not start upgrade: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'started': True}
+
+
+# ---- backup management (fixed, validated commands; arguments as base64-encoded JSON) ----
+JOBID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+SCHED_RE = re.compile(r'^[a-z0-9 :,*./-]{1,60}$')
+COMMENT_RE = re.compile(r'^[\w .,:()æøåÆØÅ/-]{0,120}$')
+PRUNE_KEYS = ('keep-last', 'keep-daily', 'keep-weekly', 'keep-monthly', 'keep-yearly')
+
+
+def node_name():
+    return run(['hostname']).stdout.strip()
+
+
+def backup_storages():
+    r = run(['pvesh', 'get', f'/nodes/{node_name()}/storage', '--content', 'backup', '--output-format', 'json'])
+    if r.returncode != 0:
+        raise Fail('cannot list storages')
+    return {x['storage']: x.get('type', '') for x in json.loads(r.stdout)}
+
+
+def get_job(jobid):
+    if not JOBID_RE.fullmatch(jobid):
+        raise Fail('invalid job id')
+    r = run(['pvesh', 'get', f'/cluster/backup/{jobid}', '--output-format', 'json'])
+    if r.returncode != 0:
+        raise Fail('backup job not found')
+    return json.loads(r.stdout)
+
+
+def decode(b64):
+    import base64
+    try:
+        return json.loads(base64.b64decode(b64, validate=True).decode())
+    except Exception:
+        raise Fail('invalid arguments')
+
+
+def job_args(spec, creating):
+    """Turns a validated spec into pvesh options. Only these keys can ever be set."""
+    allowed = {'enabled', 'schedule', 'storage', 'vmid', 'pool', 'all', 'exclude', 'prune', 'comment', 'mode'}
+    if not isinstance(spec, dict) or set(spec) - allowed:
+        raise Fail('unknown option')
+    args, delete = [], []
+    if 'enabled' in spec:
+        if spec['enabled'] not in (0, 1, True, False):
+            raise Fail('invalid enabled')
+        args += ['--enabled', '1' if spec['enabled'] else '0']
+    if 'schedule' in spec:
+        if not isinstance(spec['schedule'], str) or not SCHED_RE.fullmatch(spec['schedule']):
+            raise Fail('invalid schedule')
+        args += ['--schedule', spec['schedule']]
+    if 'storage' in spec:
+        if spec['storage'] not in backup_storages():
+            raise Fail('storage is not a backup storage')
+        args += ['--storage', spec['storage']]
+    if 'mode' in spec:
+        if spec['mode'] not in ('snapshot', 'suspend', 'stop'):
+            raise Fail('invalid mode')
+        args += ['--mode', spec['mode']]
+    if 'comment' in spec:
+        if not isinstance(spec['comment'], str) or not COMMENT_RE.fullmatch(spec['comment']):
+            raise Fail('invalid comment')
+        args += ['--comment', spec['comment']]
+    if sum(1 for k in ('pool', 'vmid', 'all') if k in spec and spec[k] not in (None, False)) > 1:
+        raise Fail('use one of pool, vmid or all')
+    if spec.get('all'):
+        ex = spec.get('exclude') or []
+        if not isinstance(ex, list) or not all(isinstance(v, int) and 100 <= v <= 999999999 for v in ex):
+            raise Fail('invalid exclude list')
+        args += ['--all', '1']
+        if ex:
+            args += ['--exclude', ','.join(str(v) for v in sorted(set(ex)))]
+        if not creating:
+            delete += ['vmid', 'pool'] + ([] if ex else ['exclude'])
+    elif 'exclude' in spec:
+        raise Fail('exclude only works with all')
+    if 'pool' in spec:
+        if spec['pool'] != POOL:
+            raise Fail('only the labforge pool can be used')
+        args += ['--pool', POOL]
+        if not creating:
+            delete += ['vmid', 'all', 'exclude']
+    if 'vmid' in spec:
+        ids = spec['vmid']
+        if not isinstance(ids, list) or not ids or not all(isinstance(v, int) and 100 <= v <= 999999999 for v in ids):
+            raise Fail('invalid vmid list')
+        args += ['--vmid', ','.join(str(v) for v in sorted(set(ids)))]
+        if not creating:
+            delete += ['pool', 'all', 'exclude']
+    if 'prune' in spec:
+        pr = spec['prune']
+        if not isinstance(pr, dict) or not pr or set(pr) - set(PRUNE_KEYS) or not all(
+                isinstance(v, int) and 0 < v <= 1000 for v in pr.values()):
+            raise Fail('invalid retention')
+        args += ['--prune-backups', ','.join(f'{k}={v}' for k, v in pr.items())]
+    if creating:
+        for need in ('schedule', 'storage'):
+            if need not in spec:
+                raise Fail(f'{need} is required')
+        if 'pool' not in spec and 'vmid' not in spec and not spec.get('all'):
+            raise Fail('choose guests, all guests or the labforge pool')
+    if delete:
+        args += ['--delete', ','.join(delete)]
+    return args
+
+
+def backup_job_create(b64):
+    spec = decode(b64)
+    args = job_args(spec, True)
+    args += ['--mode', 'snapshot'] if 'mode' not in spec else []
+    r = run(['pvesh', 'create', '/cluster/backup'] + args + ['--notes-template', '{{guestname}}'])
+    if r.returncode != 0:
+        raise Fail('proxmox refused: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'created': True}
+
+
+def backup_job_update(jobid, b64):
+    get_job(jobid)
+    args = job_args(decode(b64), False)
+    if not args:
+        raise Fail('nothing to change')
+    r = run(['pvesh', 'set', f'/cluster/backup/{jobid}'] + args)
+    if r.returncode != 0:
+        raise Fail('proxmox refused: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'updated': jobid}
+
+
+def backup_job_delete(jobid):
+    j = get_job(jobid)
+    if not str(j.get('comment', '')).startswith('labforge'):
+        raise Fail('only jobs created by labforge can be deleted')
+    r = run(['pvesh', 'delete', f'/cluster/backup/{jobid}'])
+    if r.returncode != 0:
+        raise Fail('proxmox refused: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'deleted': jobid}
+
+
+def backup_index():
+    """Read-only: every backup on every backup storage (vmid, time, size, verify state)."""
+    out, errors = [], []
+    node = node_name()
+    for st in backup_storages():
+        r = run(['pvesh', 'get', f'/nodes/{node}/storage/{st}/content', '--content', 'backup',
+                 '--output-format', 'json'], timeout=90)
+        if r.returncode != 0:
+            errors.append(st)
+            continue
+        for x in json.loads(r.stdout or '[]'):
+            if isinstance(x.get('vmid'), int):
+                out.append({'storage': st, 'vmid': x['vmid'], 'ctime': x.get('ctime', 0),
+                            'size': x.get('size', 0),
+                            'verify': (x.get('verification') or {}).get('state')})
+    return {'backups': out, 'failed': errors}
+
+
+BKP_RUN = 'vzdump "$@"; echo "LF_EXIT=$?"'
+
+
+def bkp_key(kind, ident):
+    return f'labforge-bkp-{kind}-{ident}'.replace('_', '-')[:90]
+
+
+def bkp_log(key):
+    return f'/var/log/{key}.log'
+
+
+def start_vzdump(key, vz_args):
+    st = run(['systemctl', 'is-active', key]).stdout.strip()
+    if st in ('active', 'activating'):
+        raise Fail('a backup is already running for this')
+    open(bkp_log(key), 'w').close()
+    r = run(['systemd-run', '--unit', key, '--collect',
+             '--property=StandardOutput=append:' + bkp_log(key), '--property=StandardError=append:' + bkp_log(key),
+             'bash', '-c', BKP_RUN, 'vzdump'] + vz_args)
+    if r.returncode != 0:
+        raise Fail('could not start backup: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'started': True, 'key': key}
+
+
+def backup_job_run(jobid):
+    j = get_job(jobid)
+    args = ['--storage', j['storage'], '--mode', j.get('mode', 'snapshot'), '--notes-template', '{{guestname}}']
+    if j.get('pool'):
+        args += ['--pool', j['pool']]
+    elif j.get('all'):
+        args += ['--all', '1'] + (['--exclude', j['exclude']] if j.get('exclude') else [])
+    else:
+        ids = [v for v in str(j.get('vmid', '')).split(',') if v.strip()]
+        if not ids or not all(VMID_RE.fullmatch(v.strip()) for v in ids):
+            raise Fail('job has no guests')
+        args = [v.strip() for v in ids] + args
+    if j.get('compress') and backup_storages().get(j['storage']) != 'pbs':
+        args += ['--compress', j['compress']]
+    return start_vzdump(bkp_key('job', jobid), args)
+
+
+def backup_guest_start(vmid_s, storage):
+    vmid = parse_vmid(vmid_s)
+    stores = backup_storages()
+    if storage not in stores:
+        raise Fail('storage is not a backup storage')
+    g = find_guest(vmid)
+    if g.get('template'):
+        raise Fail('templates are not backed up here')
+    args = [str(vmid), '--storage', storage, '--mode', 'snapshot', '--notes-template', '{{guestname}}']
+    if stores[storage] != 'pbs':
+        args += ['--compress', 'zstd']
+    return start_vzdump(bkp_key('guest', vmid), args)
+
+
+def backup_status(key, offset_s='0'):
+    if not re.fullmatch(r'labforge-bkp-(job|guest)-[A-Za-z0-9-]{1,70}', key) or not re.fullmatch(r'[0-9]{1,9}', offset_s):
+        raise Fail('invalid arguments')
+    offset = int(offset_s)
+    st = run(['systemctl', 'is-active', key]).stdout.strip()
+    try:
+        with open(bkp_log(key), 'rb') as f:
+            data = f.read()
+    except OSError:
+        data = b''
+    chunk = data[offset:offset + 20000]
+    m = re.search(rb'LF_EXIT=(\d+)\s*$', data)
+    return {'active': st in ('active', 'activating'), 'exitCode': int(m.group(1)) if m else None,
+            'log': chunk.decode('utf-8', 'replace'), 'next': offset + len(chunk)}
+
+
+UPGRADE_UNIT = 'labforge-pve-upgrade'
+UPGRADE_LOG = '/var/log/labforge-upgrade.log'
+INST_RE = re.compile(r'^Inst (\S+) (?:\[([^\]]+)\] )?\((\S+) ([^)]*)\)')
+
+
+def host_status():
+    up = run(['apt-get', '-s', 'dist-upgrade'], timeout=120)
+    pkgs = []
+    for line in up.stdout.splitlines():
+        m = INST_RE.match(line)
+        if m:
+            pkgs.append({'name': m.group(1), 'from': m.group(2) or '', 'to': m.group(3),
+                         'security': 'security' in m.group(4).lower()})
+    try:
+        import os
+        checked = int(os.stat('/var/lib/apt/lists').st_mtime)
+        reboot = os.path.exists('/run/reboot-required')
+    except OSError:
+        checked, reboot = None, False
+    return {
+        'kernel': run(['uname', '-r']).stdout.strip(),
+        'pve': run(['pveversion']).stdout.strip(),
+        'uptime': run(['uptime', '-p']).stdout.strip(),
+        'upgradable': pkgs[:300],
+        'upgradableCount': len(pkgs),
+        'securityCount': sum(1 for p in pkgs if p['security']),
+        'listCheckedAt': checked,
+        'rebootRequired': reboot,
+        'upgrade': upgrade_state(),
+    }
+
+
+# ---------- ZFS copy of a data mountpoint (Nextcloud) to a different pool ----------
+NC_DEST = settings().get('ncBackupDataset') or 'vm-data/nc-backup'
+NC_SRC_KEEP = 7
+NC_DST_KEEP = 30
+SNAP_PREFIX = 'lfbak-'
+
+
+LXC_CONF_DIR = '/etc/pve/lxc'
+MP_RE = re.compile(r'^(mp[0-9]{1,3}): ([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+),(.*)$')
+DAY_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+
+def parse_mounts(text):
+    """Volume-backed mount points in a container config. Bind mounts and snapshot sections are ignored."""
+    res = []
+    for line in text.splitlines():
+        if line.startswith('['):
+            break
+        m = MP_RE.match(line)
+        if not m:
+            continue
+        key, storage, volume, rest = m.groups()
+        opts = dict(x.split('=', 1) for x in rest.split(',') if '=' in x)
+        res.append({'key': key, 'storage': storage, 'volume': volume, 'path': opts.get('mp', '')})
+    return res
+
+
+def recording_days(mountpoint):
+    """Day folders under recordings/ (Frigate). The guest controls the content, so symlinks are not followed."""
+    d = os.path.join(mountpoint, 'recordings')
+    if os.path.islink(d) or not os.path.isdir(d):
+        return []
+    return sorted(x for x in os.listdir(d) if DAY_RE.match(x))
+
+
+def datadisk_usage():
+    r = run(['zfs', 'list', '-Hp', '-o', 'name,used,avail,refquota,mountpoint'])
+    if r.returncode != 0:
+        raise Fail('cannot list datasets')
+    sets = {}
+    for line in r.stdout.splitlines():
+        name, used, avail, quota, mnt = line.split('\t')
+        sets[name] = (int(used), int(avail), int(quota) if quota.isdigit() else 0, mnt)
+    disks = []
+    for fn in sorted(os.listdir(LXC_CONF_DIR)):
+        vmid = fn[:-5]
+        if not fn.endswith('.conf') or not VMID_RE.fullmatch(vmid):
+            continue
+        with open(os.path.join(LXC_CONF_DIR, fn)) as f:
+            mounts = parse_mounts(f.read())
+        for m in mounts:
+            # For a zfspool storage the dataset is <pool>/<volume>, and our pools are named like the storage.
+            ds = sets.get(f"{m['storage']}/{m['volume']}")
+            if not ds or not ds[2]:
+                continue
+            used, avail, quota, mnt = ds
+            disks.append({'vmid': int(vmid), 'key': m['key'], 'path': m['path'], 'storage': m['storage'],
+                          'sizeBytes': quota, 'usedBytes': used, 'availBytes': avail,
+                          'days': recording_days(mnt)})
+    pools = []
+    for name in sorted({d['storage'] for d in disks}):
+        if name in sets:
+            used, avail, _, _ = sets[name]
+            pools.append({'name': name, 'usedBytes': used, 'availBytes': avail})
+    return {'disks': disks, 'pools': pools}
+
+
+CAMERA_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+CAMERA_LOG_RE = re.compile(r'^(\S+) .*?\b(?:watchdog|ffmpeg)\.([A-Za-z0-9_-]{1,64})[. ]')
+FRIGATE_ERRORS = (
+    ('unreachable', re.compile(r'No route to host|Connection refused|Connection timed out')),
+    ('noRecording', re.compile(r'No new recording segments')),
+    ('crash', re.compile(r'Ffmpeg process crashed')),
+)
+
+
+def camera_errors(log):
+    """Counts per camera and kind, with the time of the latest one. The log lines themselves are not returned."""
+    res = {}
+    for line in log.splitlines():
+        m = CAMERA_LOG_RE.match(line)
+        if not m:
+            continue
+        at, cam = m.groups()
+        for kind, rx in FRIGATE_ERRORS:
+            if rx.search(line):
+                c = res.setdefault(cam, {'unreachable': 0, 'noRecording': 0, 'crash': 0, 'lastAt': at})
+                c[kind] += 1
+                c['lastAt'] = max(c['lastAt'], at)
+    return res
+
+
+def num(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+
+
+def frigate_summary(stats, storage, cfg, errors):
+    """Picks only the fields the portal shows. The input comes from inside a guest, so nothing is trusted."""
+    as_dict = lambda x: x if isinstance(x, dict) else {}
+    stats, storage, cfg = as_dict(stats), as_dict(storage), as_dict(cfg)
+    cameras = []
+    for name, c in list(as_dict(cfg.get('cameras')).items())[:64]:
+        if not CAMERA_RE.fullmatch(name):
+            continue
+        c = as_dict(c)
+        st, use = as_dict(as_dict(stats.get('cameras')).get(name)), as_dict(storage.get(name))
+        rec = as_dict(c.get('record'))
+        # "retain" up to 0.16, "continuous" from 0.17
+        days = num(as_dict(rec.get('continuous')).get('days'))
+        if days is None:
+            days = num(as_dict(rec.get('retain')).get('days'))
+        cameras.append({'name': name, 'enabled': c.get('enabled', True) is not False,
+                        'fps': num(st.get('camera_fps')), 'skippedFps': num(st.get('skipped_fps')),
+                        'usedMb': num(use.get('usage')), 'mbPerHour': num(use.get('bandwidth')),
+                        'retainDays': days, 'errors': errors.get(name)})
+    service = as_dict(stats.get('service'))
+    text = lambda x: x[:40] if isinstance(x, str) else None
+    inference = [num(as_dict(d).get('inference_speed')) for d in as_dict(stats.get('detectors')).values()]
+    return {'version': text(service.get('version')), 'latestVersion': text(service.get('latest_version')),
+            'uptime': num(service.get('uptime')),
+            'inferenceMs': next((x for x in inference if x is not None), None), 'cameras': cameras}
+
+
+def frigate_status(vmid_s):
+    vmid = parse_vmid(vmid_s)
+    g = find_guest(vmid)
+    if g.get('pool') != POOL or g.get('type') != 'lxc':
+        raise Fail('only containers in the labforge pool')
+    inside = ['pct', 'exec', str(vmid), '--', 'docker']
+
+    def api(path):
+        r = run(inside + ['exec', 'frigate', 'curl', '-sf', '-m', '10', f'http://127.0.0.1:5000/api/{path}'])
+        if r.returncode != 0:
+            raise Fail('frigate does not answer')
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            raise Fail('unreadable answer from frigate')
+
+    logs = run(inside + ['logs', '--timestamps', '--since', '24h', 'frigate'], timeout=60)
+    return frigate_summary(api('stats'), api('recordings/storage'), api('config'),
+                           camera_errors(logs.stdout + logs.stderr))
+
+
+FRIGATE_URL = 'http://127.0.0.1:5000/api/'
+MAX_CONFIG = 200_000
+SHM_RE = re.compile(r'''^([ \t]*shm_size:[ \t]*)['"]?([0-9]+)[ \t]*([kKmMgG])[bB]?['"]?[ \t]*(#[^\n]*)?$''', re.M)
+CACHE_RE = re.compile(r'(target:[ \t]*/tmp/cache[ \t]*\n(?:[ \t]+[^\n]*\n){0,2}?[ \t]+size:[ \t]*)([0-9]+)')
+DIR_RE = re.compile(r'^/[A-Za-z0-9_./-]{1,200}$')
+
+
+def frigate_guest(vmid_s):
+    vmid = parse_vmid(vmid_s)
+    g = find_guest(vmid)
+    if g.get('pool') != POOL or g.get('type') != 'lxc':
+        raise Fail('only containers in the labforge pool')
+    return vmid
+
+
+def redact(text):
+    """Frigate quotes the config in its error messages; camera passwords must not travel further."""
+    text = re.sub(r'(://)[^/\s"\']*@', r'\1***@', text)
+    return re.sub(r'((?:password|api_key)\W{1,4})[^\s,}\'"]+', r'\1***', text, flags=re.I)
+
+
+def frigate_config_get(vmid_s):
+    vmid = frigate_guest(vmid_s)
+    r = run(['pct', 'exec', str(vmid), '--', 'docker', 'exec', 'frigate', 'curl', '-sf', '-m', '20',
+             FRIGATE_URL + 'config/raw'])
+    if r.returncode != 0:
+        raise Fail('frigate does not answer')
+    text = r.stdout
+    if text.startswith('"'):
+        text = json.loads(text)
+    if len(text) > MAX_CONFIG:
+        raise Fail('config is too large')
+    return {'config': text}
+
+
+def frigate_config_save(vmid_s, b64):
+    vmid = frigate_guest(vmid_s)
+    text = decode_text(b64)
+    inside = ['pct', 'exec', str(vmid), '--', 'docker', 'exec']
+    if run(inside + ['frigate', 'cp', '/config/config.yaml', '/config/config.yaml.labforge-bak']).returncode != 0:
+        raise Fail('cannot back up the current config')
+    r = run(inside + ['-i', 'frigate', 'curl', '-s', '-m', '60', '-w', '\n%{http_code}', '-X', 'POST',
+                      '-H', 'Content-Type: text/plain', '--data-binary', '@-',
+                      FRIGATE_URL + 'config/save?save_option=restart'], timeout=90, input=text)
+    body, _, code = r.stdout.rpartition('\n')
+    if code != '200':
+        try:
+            body = json.loads(body).get('message') or body
+        except (ValueError, AttributeError):
+            pass
+        raise Fail('frigate rejected the config: ' + redact(str(body))[-600:])
+    return {'saved': True}
+
+
+def decode_text(b64):
+    if not re.fullmatch(r'[A-Za-z0-9+/=]{1,280000}', b64):
+        raise Fail('bad data')
+    try:
+        text = base64.b64decode(b64, validate=True).decode()
+    except (ValueError, UnicodeDecodeError):
+        raise Fail('bad data')
+    if not 0 < len(text) <= MAX_CONFIG:
+        raise Fail('bad size')
+    return text
+
+
+def read_compose(vmid):
+    inside = ['pct', 'exec', str(vmid), '--']
+    r = run(inside + ['docker', 'inspect', 'frigate', '--format',
+                      '{{index .Config.Labels "com.docker.compose.project.working_dir"}}'])
+    d = r.stdout.strip()
+    if r.returncode != 0 or not DIR_RE.fullmatch(d):
+        raise Fail('frigate is not run by docker compose')
+    path = d + '/docker-compose.yml'
+    r = run(inside + ['cat', path])
+    if r.returncode != 0:
+        raise Fail('cannot read the compose file')
+    return d, path, r.stdout
+
+
+def mem_sizes(compose):
+    """(cache MB, shm MB) as set in the compose file; None where the setting is missing."""
+    c, s = CACHE_RE.search(compose), SHM_RE.search(compose)
+    unit = {'k': 1 / 1024, 'm': 1, 'g': 1024}
+    return (int(int(c.group(2)) / 1048576) if c else None,
+            int(int(s.group(2)) * unit[s.group(3).lower()]) if s else None)
+
+
+def set_mem_sizes(compose, cache_mb, shm_mb):
+    compose, a = CACHE_RE.subn(lambda m: m.group(1) + str(cache_mb * 1048576), compose)
+    compose, b = SHM_RE.subn(lambda m: f"{m.group(1)}'{shm_mb}mb'", compose)
+    if a != 1 or b != 1:
+        raise Fail('the compose file does not have exactly one cache size and one shm_size')
+    return compose
+
+
+def frigate_mem(vmid_s):
+    vmid = frigate_guest(vmid_s)
+    cache, shm = mem_sizes(read_compose(vmid)[2])
+    r = run(['pct', 'exec', str(vmid), '--', 'docker', 'exec', 'frigate', 'df', '-B1', '--output=used',
+             '/tmp/cache', '/dev/shm'])
+    used = [int(int(x) / 1048576) for x in r.stdout.split()[1:] if x.isdigit()] if r.returncode == 0 else []
+    return {'cacheMb': cache, 'shmMb': shm, 'cacheUsedMb': used[0] if len(used) == 2 else None,
+            'shmUsedMb': used[1] if len(used) == 2 else None, 'guestMemMb': guest_mem_mb(vmid)}
+
+
+def guest_mem_mb(vmid):
+    return int(find_guest(vmid).get('maxmem', 0) / 1048576)
+
+
+def frigate_mem_set(vmid_s, cache_s, shm_s):
+    vmid = frigate_guest(vmid_s)
+    if not (cache_s.isdigit() and shm_s.isdigit()):
+        raise Fail('bad size')
+    cache, shm = int(cache_s), int(shm_s)
+    if not (256 <= cache <= 32768 and 64 <= shm <= 8192):
+        raise Fail('cache must be 256-32768 MB and shared memory 64-8192 MB')
+    if cache + shm > guest_mem_mb(vmid) / 2:
+        raise Fail('cache and shared memory together can use at most half of the guest memory')
+    d, path, old = read_compose(vmid)
+    new = set_mem_sizes(old, cache, shm)
+    inside = ['pct', 'exec', str(vmid), '--']
+    write = lambda text, to: run(inside + ['tee', to], input=text).returncode == 0
+    up = lambda: run(inside + ['docker', 'compose', '--project-directory', d, 'up', '-d', 'frigate'], timeout=180)
+    if not write(old, path + '.labforge-bak') or not write(new, path):
+        raise Fail('cannot write the compose file')
+    r = up()
+    if r.returncode != 0:
+        write(old, path)
+        up()
+        raise Fail('frigate did not start with the new sizes; the old file is restored')
+    return {'cacheMb': cache, 'shmMb': shm}
+
+
+def nc_dataset(vmid):
+    """The ZFS dataset behind the guest's /srv/nextcloud mountpoint (only guests in the pool)."""
+    g = find_guest(vmid)
+    if g.get('pool') != POOL or g.get('template'):
+        raise Fail('guest is not in the labforge pool')
+    r = run(['pct', 'config', str(vmid)])
+    if r.returncode != 0:
+        raise Fail('cannot read guest config')
+    m = re.search(r'^mp\d+: ([a-z0-9-]+):(subvol-%d-disk-\d+),[^\n]*mp=/srv/nextcloud' % vmid, r.stdout, re.M)
+    if not m:
+        raise Fail('no /srv/nextcloud mountpoint on this guest')
+    pool = m.group(1)
+    z = run(['zfs', 'list', '-H', '-o', 'name', f'{pool}/{m.group(2)}'])
+    if z.returncode != 0:
+        raise Fail('the mountpoint is not on ZFS')
+    return f'{pool}/{m.group(2)}', m.group(2)
+
+
+def zsnaps(ds):
+    r = run(['zfs', 'list', '-H', '-t', 'snapshot', '-o', 'name', '-s', 'creation', '-d', '1', ds])
+    if r.returncode != 0:
+        return []
+    return [l.split('@', 1)[1] for l in r.stdout.split() if '@' + SNAP_PREFIX in l]
+
+
+def nc_backup_status(vmid_s):
+    vmid = parse_vmid(vmid_s)
+    src, leaf = nc_dataset(vmid)
+    dst = f'{NC_DEST}/{leaf}'
+    d = zsnaps(dst)
+    used = run(['zfs', 'list', '-H', '-p', '-o', 'used', dst])
+    return {'source': src, 'target': dst, 'copies': len(d), 'latest': d[-1] if d else None,
+            'targetBytes': int(used.stdout.strip()) if used.returncode == 0 and used.stdout.strip() else 0}
+
+
+def nc_backup(vmid_s):
+    import time
+    vmid = parse_vmid(vmid_s)
+    if busy_reason() == 'a backup is running':
+        raise Fail('refused: a backup is running')
+    src, leaf = nc_dataset(vmid)
+    dst = f'{NC_DEST}/{leaf}'
+    if run(['zfs', 'list', '-H', NC_DEST]).returncode != 0:
+        r = run(['zfs', 'create', '-o', 'mountpoint=none', NC_DEST])
+        if r.returncode != 0:
+            raise Fail('cannot create the target dataset: ' + (r.stderr or '').strip()[-150:])
+    snap = SNAP_PREFIX + time.strftime('%Y%m%d-%H%M%S')
+    r = run(['zfs', 'snapshot', f'{src}@{snap}'])
+    if r.returncode != 0:
+        raise Fail('snapshot failed: ' + (r.stderr or '').strip()[-150:])
+    have_src, have_dst = zsnaps(src), set(zsnaps(dst))
+    common = next((s for s in reversed(have_src[:-1]) if s in have_dst), None)
+    send = ['zfs', 'send', '-i', f'@{common}', f'{src}@{snap}'] if common else ['zfs', 'send', f'{src}@{snap}']
+    recv = ['zfs', 'receive', '-u', '-F', dst]
+    p1 = subprocess.Popen(send, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p2 = subprocess.run(recv, stdin=p1.stdout, capture_output=True, timeout=6 * 3600)
+    p1.stdout.close()
+    err1 = p1.stderr.read().decode()
+    p1.wait()
+    if p1.returncode != 0 or p2.returncode != 0:
+        run(['zfs', 'destroy', f'{src}@{snap}'])
+        raise Fail('copy failed: ' + (err1 + p2.stderr.decode()).strip()[-200:])
+    run(['zfs', 'set', 'readonly=on', dst])
+    for ds, keep in ((src, NC_SRC_KEEP), (dst, NC_DST_KEEP)):
+        snaps = zsnaps(ds)
+        for old in snaps[:-keep]:
+            if SNAP_PREFIX in old:
+                run(['zfs', 'destroy', f'{ds}@{old}'])
+    return {'snapshot': snap, 'incremental': common is not None, **nc_backup_status(vmid_s)}
+
+
+def busy_reason():
+    if run(['systemctl', 'is-active', UPGRADE_UNIT]).stdout.strip() == 'active':
+        return 'an upgrade is running'
+    if run(['pgrep', '-x', 'vzdump']).returncode == 0:
+        return 'a backup is running'
+    return None
+
+
+def host_power(action):
+    if action not in ('reboot', 'shutdown'):
+        raise Fail('unknown action')
+    why = busy_reason()
+    if why:
+        raise Fail(f'refused: {why}')
+    verb = 'reboot' if action == 'reboot' else 'poweroff'
+    r = run(['systemd-run', '--unit', 'labforge-pve-power', '--collect', '--on-active=10s',
+             'systemctl', verb])
+    if r.returncode != 0:
+        raise Fail('could not schedule: ' + (r.stderr or '').strip()[-150:])
+    return {'action': action, 'in': 10}
+
+
+def upgrade_state():
+    st = run(['systemctl', 'is-active', UPGRADE_UNIT]).stdout.strip()
+    try:
+        with open(UPGRADE_LOG, errors='replace') as f:
+            tail = f.read()[-3000:]
+    except OSError:
+        tail = ''
+    return {'active': st in ('active', 'activating'), 'logTail': tail}
+
+
+def host_apt_update():
+    r = run(['apt-get', 'update'], timeout=240)
+    if r.returncode != 0:
+        raise Fail('apt-get update failed: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'result': 'updated'}
+
+
+def host_upgrade_start():
+    if upgrade_state()['active']:
+        raise Fail('an upgrade is already running')
+    open(UPGRADE_LOG, 'w').close()
+    r = run(['systemd-run', '--unit', UPGRADE_UNIT, '--collect', '--property=StandardOutput=append:' + UPGRADE_LOG,
+             '--property=StandardError=append:' + UPGRADE_LOG, '--setenv=DEBIAN_FRONTEND=noninteractive',
+             'apt-get', '-y', '-o', 'Dpkg::Options::=--force-confold', 'dist-upgrade'])
+    if r.returncode != 0:
+        raise Fail('could not start upgrade: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'started': True}
+
+
+def install_host_agent(manager, version, name):
+    if not IP_RE.fullmatch(manager) or not VER_RE.fullmatch(version) or not NAME_RE.fullmatch(name):
+        raise Fail('invalid manager, version or name')
+    import os
+    env = dict(os.environ, WAZUH_MANAGER=manager, WAZUH_AGENT_NAME=name, WAZUH_VER=version)
+    r = subprocess.run(['bash', '-c', AGENT_SCRIPT], capture_output=True, text=True, timeout=900, env=env)
+    text = (r.stdout.strip() or r.stderr.strip())
+    if r.returncode != 0:
+        raise Fail(f'install failed ({r.returncode}): ' + text[-200:])
+    return {'result': text.splitlines()[-1] if text else 'ok'}
+
+
+# ---------- Linux servers from cloud-init templates ----------
+IMG_DIR = '/var/lib/vz/template/iso'
+SNIPPETS = '/var/lib/vz/snippets'
+DISK_STORAGE = settings().get('vmStorage') or 'vm-data'
+BRIDGE = settings().get('bridge') or 'vmbr0'
+VLAN = settings().get('vlan', 503)  # 0 means untagged
+TEMPLATES = {
+    'debian12': {'vmid': 9001, 'name': 'tpl-debian12', 'file': 'debian-12-genericcloud-amd64.qcow2',
+                 'url': 'https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2'},
+    'ubuntu2404': {'vmid': 9002, 'name': 'tpl-ubuntu2404', 'file': 'ubuntu-24.04-server-cloudimg-amd64.img',
+                   'url': 'https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img'},
+}
+NAME_RE = re.compile(r'^[a-z][a-z0-9-]{0,62}$')
+
+
+def tpl_of(os_name):
+    if os_name not in TEMPLATES:
+        raise Fail('unknown os')
+    return TEMPLATES[os_name]
+
+
+def vm_exists(vmid):
+    return run(['qm', 'config', str(vmid)]).returncode == 0 or run(['pct', 'config', str(vmid)]).returncode == 0
+
+
+def is_template(vmid):
+    r = run(['qm', 'config', str(vmid)])
+    return r.returncode == 0 and re.search(r'^template: 1$', r.stdout, re.M) is not None
+
+
+def vm_template(os_name):
+    t = tpl_of(os_name)
+    if is_template(t['vmid']):
+        return {'vmid': t['vmid'], 'already': True}
+    if vm_exists(t['vmid']):
+        raise Fail(f"vmid {t['vmid']} is in use but is not the {os_name} template")
+    img = f"{IMG_DIR}/{t['file']}"
+    if not os.path.exists(img):
+        tmp = img + '.part'
+        r = run(['wget', '-q', '-O', tmp, t['url']], timeout=1800)
+        if r.returncode != 0:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise Fail('could not download the cloud image')
+        os.replace(tmp, img)
+    vmid = str(t['vmid'])
+    r = run(['qm', 'create', vmid, '--name', t['name'], '--memory', '2048', '--cores', '2',
+             '--cpu', 'x86-64-v2-AES', '--net0', f'virtio,bridge={BRIDGE},' + (f'tag={VLAN},' if VLAN else '') + 'firewall=1',
+             '--scsihw', 'virtio-scsi-single', '--agent', 'enabled=1', '--ostype', 'l26',
+             '--serial0', 'socket', '--vga', 'serial0', '--boot', 'order=scsi0',
+             '--scsi0', f'{DISK_STORAGE}:0,import-from={img},iothread=1,discard=on',
+             '--ide2', f'{DISK_STORAGE}:cloudinit', '--ipconfig0', 'ip=dhcp'], timeout=900)
+    if r.returncode == 0:
+        r = run(['qm', 'template', vmid])
+    if r.returncode != 0:
+        run(['qm', 'destroy', vmid, '--purge'])
+        raise Fail('could not build the template: ' + (r.stderr or '').strip()[-200:])
+    return {'vmid': t['vmid'], 'already': False}
+
+
+def vm_spec(b64):
+    d = decode(b64)
+    allowed = {'os', 'vmid', 'name', 'cores', 'memory', 'diskGb', 'userData', 'start'}
+    if not isinstance(d, dict) or set(d) - allowed:
+        raise Fail('invalid spec')
+    tpl_of(d.get('os'))
+    vmid = d.get('vmid')
+    if not isinstance(vmid, int) or isinstance(vmid, bool) or not VMID_RE.fullmatch(str(vmid)):
+        raise Fail('invalid vmid')
+    if not isinstance(d.get('name'), str) or not NAME_RE.fullmatch(d['name']):
+        raise Fail('invalid name')
+    for key, lo, hi in (('cores', 1, 64), ('memory', 512, 262144), ('diskGb', 8, 4096)):
+        v = d.get(key)
+        if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+            raise Fail(f'{key} must be {lo}-{hi}')
+    ud = d.get('userData')
+    if not isinstance(ud, str) or not ud.startswith('#cloud-config\n') or len(ud) > 30000 or '\0' in ud:
+        raise Fail('invalid cloud-config')
+    d['start'] = bool(d.get('start', True))
+    return d
+
+
+WINDOWS_TEMPLATES = {'windows2025v2': 102, 'windows2025v1': 103, 'windows2025agent': 9003}
+AGENT_TPL_VMID = 9003
+AGENT_TPL_SOURCE = 102
+AGENT_TPL_TAG = 'labforge-tplprep'
+VIRTIO_ISO = 'local:iso/virtio-win.iso'
+
+
+def agent_tpl_state():
+    r = run(['qm', 'config', str(AGENT_TPL_VMID)])
+    if r.returncode != 0:
+        return {'exists': False}
+    st = run(['qm', 'status', str(AGENT_TPL_VMID)]).stdout
+    ping = run(['qm', 'agent', str(AGENT_TPL_VMID), 'ping'])
+    return {'exists': True, 'template': re.search(r'^template: 1$', r.stdout, re.M) is not None,
+            'running': 'running' in st, 'agent': ping.returncode == 0,
+            'prep': AGENT_TPL_TAG in r.stdout}
+
+
+def windows_agent_prep():
+    """Clone the manual Windows template into a VM the user installs the guest agent in (the template itself is untouched)."""
+    st = agent_tpl_state()
+    if st['exists']:
+        if st['template']:
+            raise Fail('the agent template is already built')
+        if not st['prep']:
+            raise Fail(f'vmid {AGENT_TPL_VMID} is in use by something else')
+        return st
+    if not is_template(AGENT_TPL_SOURCE):
+        raise Fail('the Windows template is missing')
+    n = str(AGENT_TPL_VMID)
+    steps = [
+        ['qm', 'clone', str(AGENT_TPL_SOURCE), n, '--name', 't-ws2025-agent', '--full', '1', '--storage', DISK_STORAGE, '--pool', POOL],
+        ['qm', 'set', n, '--sockets', '1', '--cores', '2', '--memory', '4096', '--agent', 'enabled=1',
+         '--tags', AGENT_TPL_TAG, '--ide0', VIRTIO_ISO + ',media=cdrom'],
+        ['qm', 'start', n],
+    ]
+    for i, cmd in enumerate(steps):
+        r = run(cmd, timeout=3600)
+        if r.returncode != 0:
+            if i > 0 or run(['qm', 'config', n]).returncode == 0:
+                run(['qm', 'destroy', n, '--purge'])
+            raise Fail(f"{cmd[1]} failed: " + (r.stderr or '').strip()[-200:])
+    return agent_tpl_state()
+
+
+def windows_agent_seal():
+    """Once the agent answers: shut the prep VM down, detach the ISO and turn it into the new template."""
+    st = agent_tpl_state()
+    if not st['exists'] or not st.get('prep') or st.get('template'):
+        raise Fail('there is no agent template in preparation')
+    if not st['agent']:
+        raise Fail('the guest agent does not answer yet')
+    n = str(AGENT_TPL_VMID)
+    if run(['qm', 'shutdown', n, '--timeout', '180'], timeout=240).returncode != 0:
+        raise Fail('could not shut the VM down cleanly')
+    for step in (['qm', 'set', n, '--ide0', 'none,media=cdrom', '--tags', 'labforge-template'], ['qm', 'template', n]):
+        r = run(step, timeout=300)
+        if r.returncode != 0:
+            raise Fail(f"{step[1]} failed: " + (r.stderr or '').strip()[-200:])
+    return agent_tpl_state()
+
+
+def vm_clone_windows(b64):
+    d = decode(b64)
+    if not isinstance(d, dict) or set(d) - {'os', 'vmid', 'name', 'cores', 'memory', 'diskGb', 'start'}:
+        raise Fail('invalid spec')
+    src = WINDOWS_TEMPLATES.get(d.get('os'))
+    if not src:
+        raise Fail('unknown os')
+    vmid = d.get('vmid')
+    if not isinstance(vmid, int) or isinstance(vmid, bool) or not VMID_RE.fullmatch(str(vmid)):
+        raise Fail('invalid vmid')
+    if not isinstance(d.get('name'), str) or not NAME_RE.fullmatch(d['name']):
+        raise Fail('invalid name')
+    for key, lo, hi in (('cores', 1, 64), ('memory', 2048, 262144), ('diskGb', 40, 4096)):
+        v = d.get(key)
+        if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+            raise Fail(f'{key} must be {lo}-{hi}')
+    if not is_template(src):
+        raise Fail('the Windows template is missing')
+    if vm_exists(vmid):
+        raise Fail('vmid is already in use')
+    n = str(vmid)
+    steps = [
+        ['qm', 'clone', str(src), n, '--name', d['name'], '--full', '1', '--storage', DISK_STORAGE, '--pool', POOL],
+        ['qm', 'set', n, '--sockets', '1', '--cores', str(d['cores']), '--memory', str(d['memory']), '--tags', 'labforge-server',
+         '--agent', 'enabled=1'],
+    ]
+    cfg = run(['qm', 'config', str(src)]).stdout
+    m = re.search(r'^scsi0:.*size=(\d+)G', cfg, re.M)
+    if m and d['diskGb'] > int(m.group(1)):
+        steps.append(['qm', 'resize', n, 'scsi0', f"{d['diskGb']}G"])
+    if d.get('start', True):
+        steps.append(['qm', 'start', n])
+    for i, cmd in enumerate(steps):
+        r = run(cmd, timeout=3600)
+        if r.returncode != 0:
+            if i > 0 or run(['qm', 'config', n]).returncode == 0:
+                run(['qm', 'destroy', n, '--purge'])
+            raise Fail(f"{cmd[1]} failed: " + (r.stderr or '').strip()[-200:])
+    return {'vmid': vmid}
+
+
+def vm_create(b64):
+    d = vm_spec(b64)
+    t = tpl_of(d['os'])
+    vmid = str(d['vmid'])
+    if not is_template(t['vmid']):
+        raise Fail('the template does not exist yet; run vm-template first')
+    if vm_exists(d['vmid']):
+        raise Fail('vmid is already in use')
+    snippet = f'{SNIPPETS}/lf-{vmid}.yaml'
+    os.makedirs(SNIPPETS, exist_ok=True)
+    fd = os.open(snippet + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(d['userData'])
+    os.replace(snippet + '.tmp', snippet)
+    steps = [
+        ['qm', 'clone', str(t['vmid']), vmid, '--name', d['name'], '--full', '1', '--storage', DISK_STORAGE, '--pool', POOL],
+        ['qm', 'set', vmid, '--cores', str(d['cores']), '--memory', str(d['memory']),
+         '--cicustom', f'user=local:snippets/lf-{vmid}.yaml', '--tags', 'labforge-server'],
+        ['qm', 'resize', vmid, 'scsi0', f"{d['diskGb']}G"],
+    ]
+    if d['start']:
+        steps.append(['qm', 'start', vmid])
+    for i, cmd in enumerate(steps):
+        r = run(cmd, timeout=600)
+        if r.returncode != 0:
+            if i > 0 or run(['qm', 'config', vmid]).returncode == 0:
+                run(['qm', 'destroy', vmid, '--purge'])
+            if os.path.exists(snippet):
+                os.remove(snippet)
+            raise Fail(f"{cmd[1]} failed: " + (r.stderr or '').strip()[-200:])
+    return {'vmid': d['vmid']}
+
+
+def main():
+    argv = shlex.split(' '.join(sys.argv[1:])) if len(sys.argv) > 1 else []
+    if len(argv) == 2 and argv[0] == 'adopt':
+        return adopt(argv[1])
+    if len(argv) == 2 and argv[0] == 'release':
+        return release(argv[1])
+    if argv == ['host-status']:
+        return host_status()
+    if argv == ['host-apt-update']:
+        return host_apt_update()
+    if argv == ['host-upgrade-start']:
+        return host_upgrade_start()
+    if len(argv) == 2 and argv[0] == 'nc-backup':
+        return nc_backup(argv[1])
+    if len(argv) == 2 and argv[0] == 'nc-backup-status':
+        return nc_backup_status(argv[1])
+    if len(argv) == 2 and argv[0] == 'host-power':
+        return host_power(argv[1])
+    if argv == ['host-upgrade-status']:
+        return upgrade_state()
+    if len(argv) == 4 and argv[0] == 'install-host-agent':
+        return install_host_agent(*argv[1:])
+    if len(argv) == 2 and argv[0] == 'frigate-status':
+        return frigate_status(argv[1])
+    if len(argv) == 2 and argv[0] == 'frigate-config-get':
+        return frigate_config_get(argv[1])
+    if len(argv) == 3 and argv[0] == 'frigate-config-save':
+        return frigate_config_save(argv[1], argv[2])
+    if len(argv) == 2 and argv[0] == 'frigate-mem':
+        return frigate_mem(argv[1])
+    if len(argv) == 4 and argv[0] == 'frigate-mem-set':
+        return frigate_mem_set(*argv[1:])
+    if argv == ['datadisk-usage']:
+        return datadisk_usage()
+    if argv == ['backup-index']:
+        return backup_index()
+    if len(argv) == 2 and argv[0] == 'backup-job-create':
+        return backup_job_create(argv[1])
+    if len(argv) == 3 and argv[0] == 'backup-job-update':
+        return backup_job_update(argv[1], argv[2])
+    if len(argv) == 2 and argv[0] == 'backup-job-delete':
+        return backup_job_delete(argv[1])
+    if len(argv) == 2 and argv[0] == 'backup-job-run':
+        return backup_job_run(argv[1])
+    if len(argv) == 3 and argv[0] == 'backup-guest-start':
+        return backup_guest_start(argv[1], argv[2])
+    if argv[:1] == ['backup-status'] and len(argv) in (2, 3):
+        return backup_status(*argv[1:])
+    if len(argv) == 2 and argv[0] == 'guest-pkg-status':
+        return guest_pkg_status(argv[1])
+    if argv[:1] == ['guest-upgrade-start'] and len(argv) in (2, 3):
+        return guest_upgrade_start(*argv[1:])
+    if argv[:1] == ['guest-upgrade-status'] and len(argv) in (2, 3):
+        return guest_upgrade_status(*argv[1:])
+    if argv[:1] == ['guest-upgrade'] and len(argv) in (2, 3):
+        return guest_upgrade(*argv[1:])
+    if len(argv) == 5 and argv[0] == 'install-wazuh-agent':
+        return install_wazuh_agent(*argv[1:])
+    if len(argv) == 2 and argv[0] == 'vm-template':
+        return vm_template(argv[1])
+    if argv == ['windows-agent-prep']:
+        return windows_agent_prep()
+    if argv == ['windows-agent-status']:
+        return agent_tpl_state()
+    if argv == ['windows-agent-seal']:
+        return windows_agent_seal()
+    if len(argv) == 2 and argv[0] == 'vm-clone-windows':
+        return vm_clone_windows(argv[1])
+    if len(argv) == 2 and argv[0] == 'vm-create':
+        return vm_create(argv[1])
+    raise Fail('unknown command')
+
+
+if __name__ == '__main__':
+    try:
+        out({'ok': True, **main()})
+    except Fail as e:
+        out({'ok': False, 'error': str(e)}, 1)
+    except Exception as e:
+        out({'ok': False, 'error': f'internal error: {type(e).__name__}'}, 1)

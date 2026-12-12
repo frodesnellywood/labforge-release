@@ -1,0 +1,6 @@
+[Unit]
+Description=Watch for a labforge update request
+[Path]
+PathExists=/opt/labforge/update/request.json
+[Install]
+WantedBy=multi-user.target

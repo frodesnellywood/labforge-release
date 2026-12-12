@@ -1,0 +1,5 @@
+[Unit]
+Description=Install a published labforge version
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/labforge-update
