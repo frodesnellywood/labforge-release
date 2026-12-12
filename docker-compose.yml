@@ -26,6 +26,7 @@ services:
     volumes:
       - ./secrets:/run/secrets:ro
       - ./update:/data/update
+      - ./caddy:/data/caddy
       - apidata:/data
     ports:
       - '2525:2525'
@@ -76,18 +77,20 @@ services:
     ports:
       - '3003:3000'
 
-  # HTTPS with a public certificate, for installations without their own reverse proxy.
+  # The web server for installations without their own: HTTPS for labforge and every service.
+  # labforge writes its configuration and reloads it.
   caddy:
     image: caddy:2
     profiles: [caddy]
     restart: unless-stopped
     depends_on: [web]
-    command: caddy reverse-proxy --from ${PORTAL_HOST} --to web:3000
+    command: caddy run --config /etc/caddy/labforge/Caddyfile --adapter caddyfile
     ports:
       - '80:80'
       - '443:443'
     volumes:
       - caddydata:/data
+      - ./caddy:/etc/caddy/labforge:ro
 
 volumes:
   dbdata:

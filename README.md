@@ -22,7 +22,8 @@ sikkerhet og lagring på ett sted.
 ## 1. Velg hvordan HTTPS skal ordnes
 
 **A. Innebygd (enklest)** – labforge henter sertifikatet selv:
-1. Lag en DNS-oppføring (A-record) for f.eks. `apps.dittdomene.no` som peker på din offentlige IP.
+1. Lag to DNS-oppføringer (A-record) som peker på din offentlige IP: `apps.dittdomene.no` og
+   `*.apps.dittdomene.no`. Den siste gir hver tjeneste du installerer sin egen adresse.
 2. Gjør deg klar til å sende port 80 og 443 i ruteren til labforge-containeren. Du får IP-adressen
    når installasjonen er ferdig.
 
@@ -53,6 +54,7 @@ Trykk Enter for å godta forslaget i klammer.
 | Nettverksbro | vanligvis `vmbr0` |
 | VLAN | `0` hvis du ikke bruker VLAN |
 | HTTPS | `caddy` for alternativ A, `proxy` for alternativ B |
+| Nattlig backup | `j` lager jobber som tar backup av alt labforge lager, kl. 02.30 |
 | IP-adressen til Proxmox-hosten | adressen containeren når hosten på |
 | Hjemmenettet ditt | f.eks. `192.168.1.0/24` |
 
@@ -136,10 +138,10 @@ rm /etc/sudoers.d/labforge-pve /usr/local/sbin/labforge-pve /usr/local/bin/labfo
 Har du installert tjenester fra labforge, ligger de i poolen `labforge` og må fjernes for seg.
 
 ## Begrensninger
-- Bare labforge selv får HTTPS-adresse. Egne adresser til tjenestene (`navn.apps.dittdomene.no`) og
-  DNS-siden støttes ikke i denne utgaven. Du når tjenestene på IP-adressen hjemme. Tjenester som krever
-  HTTPS (f.eks. Vaultwarden) virker derfor ikke ennå, og dashbord-tjenesten kan ikke legges til.
-- Backup settes ikke opp av seg selv. Lag en jobb under **Backup**, helst mot en annen disk eller en
+- Med egen reverse proxy (alternativ B) får bare labforge selv HTTPS-adresse. Tjenestene får egne
+  adresser når du velger den innebygde webserveren (alternativ A).
+- Trafikkart og DNS-redigering følger ikke med den innebygde webserveren.
+- Nattlig backup til samme maskin beskytter ikke mot diskhavari. Bruk helst en annen disk eller en
   Proxmox Backup Server på en annen maskin.
 - «Create an app» (egne apper fra GitHub) støttes ikke i denne utgaven.
 - Linux-servere (VM) krever at *Snippets* er slått på for lageret `local`.

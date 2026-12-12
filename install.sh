@@ -22,7 +22,8 @@ STORAGE=$(ask "Lager for containeren" "local-lvm")
 BACKUP=$(ask "Backuplager" "local")
 BRIDGE=$(ask "Nettverksbro" "vmbr0")
 VLAN=$(ask "VLAN (0 = ingen)" "0")
-TLS=$(ask "HTTPS: caddy (port 80 og 443 åpne utenfra) eller proxy (du har egen)" "caddy")
+TLS=$(ask "HTTPS: caddy (alt ordnes her, port 80 og 443 sendes hit) eller proxy (du har egen)" "caddy")
+NIGHTLY=$(ask "Nattlig backup av alt labforge lager? (j/n)" "j")
 LICENSE_HINT="Lisensnøkkelen limer du inn i nettleseren ved første innlogging."
 for v in "$VMID" "$VLAN"; do [[ "$v" =~ ^[0-9]+$ ]] || die "ugyldig tall"; done
 pct status "$VMID" >/dev/null 2>&1 && die "ID $VMID er i bruk"
@@ -110,6 +111,11 @@ LXC_VLAN=$VLAN
 PVE_SSH_TARGET=lfpve@$HOSTIP
 PROTECTED_VMIDS=$VMID
 ENV
+if [ "$TLS" = caddy ]; then
+  # Read by the api at start; labforge adds one block per service later.
+  echo "CADDY_ADMIN=http://caddy:2019" >> "$WORK/.env"
+  printf '{\n\tadmin 0.0.0.0:2019 {\n\t\torigins caddy:2019\n\t}\n}\n\n%s {\n\treverse_proxy web:3000\n}\n' "$PORTAL" > "$WORK/Caddyfile"
+fi
 awk -v h="$HOSTIP" '{print h, $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub > "$WORK/known_hosts_pve"
 
 LAN=$(ip -4 route show dev "$BRIDGE" scope link | awk '{print $1}' | head -1)
@@ -121,11 +127,12 @@ chmod 0644 /etc/labforge-pve.json
 echo "== Programvare i containeren"
 pct exec "$VMID" -- bash -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq curl ca-certificates openssl python3 unattended-upgrades >/dev/null && curl -fsSL https://get.docker.com | sh >/dev/null 2>&1'
 pct exec "$VMID" -- install -d -m 700 /opt/labforge /opt/labforge/secrets /opt/labforge/backups
-pct exec "$VMID" -- install -d -m 755 -o 1000 -g 1000 /opt/labforge/update
+pct exec "$VMID" -- install -d -m 755 -o 1000 -g 1000 /opt/labforge/update /opt/labforge/caddy
 push() { pct push "$VMID" "$1" "$2" --perms "$3" ${4:+--user "$4" --group "$4"}; }
 push "$WORK/docker-compose.yml" /opt/labforge/docker-compose.yml 0644
 push "$WORK/.env" /opt/labforge/.env 0600
 push "$WORK/release.pub" /opt/labforge/release.pub 0644
+[ "$TLS" != caddy ] || push "$WORK/Caddyfile" /opt/labforge/caddy/Caddyfile 0644 1000
 for f in pve_ed25519 apps_ed25519; do push "$WORK/$f" "/opt/labforge/secrets/$f" 0600 1000; push "$WORK/$f.pub" "/opt/labforge/secrets/$f.pub" 0644 1000; done
 push "$WORK/known_hosts_pve" /opt/labforge/secrets/known_hosts_pve 0644 1000
 pct exec "$VMID" -- chmod 755 /opt/labforge/secrets
@@ -133,9 +140,22 @@ push "$WORK/labforge-update" /usr/local/sbin/labforge-update 0750
 for u in service path; do push "$WORK/labforge-update.$u" "/etc/systemd/system/labforge-update.$u" 0644; done
 pct exec "$VMID" -- bash -c 'cd /opt/labforge && docker compose up -d && systemctl daemon-reload && systemctl enable --now labforge-update.path >/dev/null'
 
+# Linux servers need «snippets» on local for their first-boot settings.
+CONTENT=$(pvesh get /storage/local --output-format json | grep -o '"content":"[^"]*"' | cut -d'"' -f4)
+case ",$CONTENT," in *,snippets,*) ;; *) pvesm set local --content "${CONTENT:+$CONTENT,}snippets" || echo "advarsel: slå på Snippets for lageret local" ;; esac
+
+if [ "$NIGHTLY" = j ]; then
+  echo "== Nattlig backup til $BACKUP"
+  job() { pvesh create /cluster/backup --id "$1" "$2" "$3" --storage "$BACKUP" --schedule "02:30" --mode snapshot --compress zstd --prune-backups keep-last=3 --enabled 1 >/dev/null 2>&1; }
+  job labforge-tjenester --pool labforge || echo "advarsel: fikk ikke laget backupjobben (lag den under Backup)"
+  job labforge-selv --vmid "$VMID" || echo "advarsel: fikk ikke laget backup av labforge selv"
+fi
+
 echo
 echo "Ferdig. Åpne https://$PORTAL"
-if [ "$TLS" = caddy ]; then echo "  Pek $PORTAL i DNS til adressen din, og send port 80 og 443 til $IP."
+if [ "$TLS" = caddy ]; then
+  echo "  1. Lag to A-poster i DNS til din offentlige IP-adresse:  $PORTAL  og  *.$PORTAL"
+  echo "  2. Send port 80 og 443 i ruteren til $IP."
 else echo "  La proxyen din sende $PORTAL (HTTPS) til http://$IP:3000 med X-Forwarded-For, -Proto og -Host."; fi
 echo "  Setup-token: $SETUP"
 echo "  $LICENSE_HINT"
