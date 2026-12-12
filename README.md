@@ -3,6 +3,10 @@
 Kontrollflate i nettleseren for en Proxmox-hjemmelab: tjenester med ett klikk, helse, backup,
 sikkerhet og lagring på ett sted.
 
+![Dashbordet, med eksempeldata](images/dashbord.jpg)
+
+![Galleriet med ferdige tjenester](images/galleri.jpg)
+
 > **Tidlig versjon.** Installasjonsskriptet er ennå ikke prøvd på mange oppsett. Les gjennom det
 > før du kjører det, og ha backup av det du er redd for.
 
@@ -56,6 +60,8 @@ Installasjonen tar 5–10 minutter. Til slutt skrives **adressen** og et **setup
 Ta vare på tokenet til du har logget inn.
 
 ## 4. Første innlogging
+
+![Førstegangsoppsett](images/forste-innlogging.jpg)
 
 1. Åpne adressen i nettleseren.
 2. Lim inn setup-token og lisensnøkkel.
