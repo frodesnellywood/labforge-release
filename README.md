@@ -82,6 +82,9 @@ server {
 }
 ```
 
+## Hva er nytt
+Se [endringsloggen](CHANGELOG.md).
+
 ## Oppdatere
 
 labforge sjekker daglig og viser hva som er endret. Ingenting oppdateres før du trykker
