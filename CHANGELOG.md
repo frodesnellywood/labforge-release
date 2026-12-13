@@ -1,5 +1,10 @@
 # Endringslogg
 
+## 1.3.2 – 2026-12-13
+
+Nytt
+- Nye versjoner: vises kort og oversiktlig under Lisens og oppdatering.
+
 ## 1.3.1 – 2026-12-13
 
 Nytt
