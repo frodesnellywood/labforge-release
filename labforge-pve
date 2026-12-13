@@ -110,6 +110,79 @@ def release(arg):
     return {'vmid': vmid, 'name': g.get('name')}
 
 
+# ---------- size and name of any guest (also ones outside the pool), nothing else ----------
+GUEST_NAME_RE = re.compile(r'^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$')
+
+
+def real_guest(vmid):
+    g = find_guest(vmid)
+    if g.get('template'):
+        raise Fail('templates are not changed from labforge')
+    if g.get('type') not in ('qemu', 'lxc'):
+        raise Fail('unknown guest type')
+    return g
+
+
+def guest_config(g, vmid):
+    r = run(['pvesh', 'get', f"/nodes/{g['node']}/{g['type']}/{vmid}/config", '--output-format', 'json'])
+    if r.returncode != 0:
+        raise Fail('cannot read the guest configuration')
+    return json.loads(r.stdout)
+
+
+def guest_set_args(kind, cfg, want, grow_only):
+    """The qm/pct options for a change. `cores` means the total number of vCPU."""
+    args = []
+    if set(want) - {'memory', 'cores', 'name'} or not want:
+        raise Fail('only memory, cores and name can be changed')
+    if 'memory' in want:
+        m = want['memory']
+        if not isinstance(m, int) or isinstance(m, bool) or not 256 <= m <= 4194304:
+            raise Fail('invalid memory size')
+        if grow_only and m < int(cfg.get('memory', 512)):
+            raise Fail('this guest is protected: it can only grow')
+        args += ['--memory', str(m)]
+    if 'cores' in want:
+        c = want['cores']
+        if not isinstance(c, int) or isinstance(c, bool) or not 1 <= c <= 512:
+            raise Fail('invalid number of cores')
+        sockets = int(cfg.get('sockets', 1))
+        if grow_only and c < int(cfg.get('cores', 1)) * sockets:
+            raise Fail('this guest is protected: it can only grow')
+        args += ['--cores', str(c)]
+        if kind == 'qemu' and sockets > 1:
+            args += ['--sockets', '1']
+    if 'name' in want:
+        n = want['name']
+        if not isinstance(n, str) or not GUEST_NAME_RE.fullmatch(n):
+            raise Fail('invalid name: letters, digits and hyphens')
+        args += ['--name' if kind == 'qemu' else '--hostname', n]
+    return args
+
+
+def guest_set(arg):
+    try:
+        d = json.loads(base64.b64decode(arg, validate=True))
+        vmid = parse_vmid(str(d.pop('vmid')))
+    except (ValueError, KeyError, AttributeError, TypeError):
+        raise Fail('invalid request')
+    g = real_guest(vmid)
+    args = guest_set_args(g['type'], guest_config(g, vmid), d, vmid in AGENT_EXTRA)
+    r = run(['qm' if g['type'] == 'qemu' else 'pct', 'set', str(vmid), *args], 120)
+    if r.returncode != 0:
+        raise Fail('proxmox refused: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'vmid': vmid}
+
+
+def guest_reboot(arg):
+    vmid = parse_vmid(arg)
+    g = real_guest(vmid)
+    r = run(['qm' if g['type'] == 'qemu' else 'pct', 'reboot', str(vmid)], 600)
+    if r.returncode != 0:
+        raise Fail('reboot failed: ' + (r.stderr or r.stdout).strip()[-200:])
+    return {'vmid': vmid}
+
+
 AGENT_SCRIPT = r"""set -eu
 export DEBIAN_FRONTEND=noninteractive
 command -v apt-get >/dev/null || { echo "unsupported: needs a Debian/Ubuntu guest"; exit 3; }
@@ -1197,6 +1270,10 @@ def main():
         return adopt(argv[1])
     if len(argv) == 2 and argv[0] == 'release':
         return release(argv[1])
+    if len(argv) == 2 and argv[0] == 'guest-set':
+        return guest_set(argv[1])
+    if len(argv) == 2 and argv[0] == 'guest-reboot':
+        return guest_reboot(argv[1])
     if argv == ['host-status']:
         return host_status()
     if argv == ['host-apt-update']:
