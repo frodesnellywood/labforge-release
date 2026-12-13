@@ -1,5 +1,10 @@
 # Endringslogg
 
+## 1.3.1 – 2026-12-13
+
+Nytt
+- Ruter: «Kun lokalt» og «Åpent fra internett» hver for seg. Dra en tjeneste over for å publisere den ut.
+
 ## 1.3.0 – 2026-12-13
 
 Nytt
