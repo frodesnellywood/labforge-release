@@ -1,5 +1,35 @@
 # Endringslogg
 
+## 1.3.0 – 2026-12-13
+
+Nytt
+- Ny app vises trinn for trinn, og «Fortsett» kjører bare det som gjenstår når noe feiler.
+- Nye apper og ruter kan publiseres på dine egne domener, også på selve domenet.
+- Domener kan foldes sammen; lukket viser hvert domene bare status.
+- DigitalOcean-kostnader: egen fane med beløp måned for måned, fakturalinjene, og en punktliste fra Claude: hva du bør gjøre, og hva du sparer på hvert punkt.
+- DigitalOcean-siden viser mer: delene i hver app med størrelse, volumer, øyeblikksbilder og reserverte IP-er.
+- Switch-siden lister portene i bruk: hva som sitter der, trunk eller aksess, VLAN, hastighet og strøm.
+- Switch, domener og DigitalOcean leses i bakgrunnen, så sidene svarer med en gang.
+- Siden «Utstyr» er borte: UniFi og Cisco kobles til hver for seg under Integrasjoner.
+- Cisco-switch: se porter, hastighet, trafikk, PoE, VLAN og hvilke enheter som sitter hvor (SG300 og lignende, bare lesing), tegnet som switchens front.
+- Gjester: endre navn, og endre minne og CPU også på gjester labforge ikke har tatt over. Installasjoner fra før må oppdatere Proxmox-hjelperen.
+- Integrasjoner: alt labforge er koblet til, samlet i en egen meny.
+- DigitalOcean: se apper, droplets, databaser, forbruk og DNS-poster. Domener med DNS der får postene laget automatisk.
+- Domener: se hvilke DNS-poster hvert domene trenger, og sjekk at de er riktige.
+- Domener sjekkes når du åpner siden, og e-postporten kan publiseres derfra.
+- Fiks det for meg: med DNS hos Domeneshop eller DigitalOcean lager labforge postene for publisering, SPF, DKIM og DMARC, etter at du har sett og godkjent endringen.
+- Flere domener: legg til egne domener under Integrasjoner → Domener, og publiser tjenester på dem. Ligger DNS et annet sted enn hos Domeneshop, lager du CNAME-posten selv.
+- E-postporten på flere adresser: én per domene. Du velger navnet selv, også fra Installer-siden.
+- Backup: trykk på «Feilede kjøringer» for å se hva som gikk galt, for hvilken gjest, og hva du kan gjøre.
+
+Rettet
+- Sertifikater: labforge venter til alle navnetjenerne har DNS-posten, så utstedelsen ikke feiler på nye navn (egen nginx-proxy må ha ny hjelper).
+- Publisering på domener med DNS hos DigitalOcean henter sertifikatet uten at port 80 må være åpen (egen nginx-proxy må ha ny hjelper).
+- Domener: nye DNS-poster vises som riktige med en gang, og DKIM vises ikke lenger grønn når det bare er samleposten * som svarer.
+- UniFi: området med utstyr velges, ikke et tomt «Default».
+- Backupkjøringer med bare advarsler telles ikke lenger som feilet.
+- Helsesjekken melder ikke lenger feil på samleadresser som `*.apps.dittdomene.no` fra egen proxy.
+
 ## 1.2.0 – 2026-12-12
 
 Nytt
