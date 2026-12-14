@@ -1,5 +1,10 @@
 # Endringslogg
 
+## 1.3.3 – 2026-12-14
+
+Endret
+- Sikkerhetsforslag som kort: hvert funn viser hvor fiksen hører hjemme, 1–5 korte steg med kommando å kopiere, og en «Godta»-knapp. Ingenting kjøres automatisk.
+
 ## 1.3.2 – 2026-12-13
 
 Nytt
