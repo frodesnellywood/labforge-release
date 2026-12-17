@@ -1,5 +1,15 @@
 # Endringslogg
 
+## 1.4.0 – 2026-12-17
+
+Nytt
+- Koble labforge til Claude: Claude kan lese en oversikt over belastning, helsesjekker og ruter, etter at du har godkjent det med passkey.
+- Tilkoblede klienter: Min konto viser hvem som har tilgang, og du kan trekke den tilbake der.
+- Widgets med Claude: be Claude lage en widget på telefonen som viser status fra labforge, for eksempel helsesjekker og belastning. Den henter tallene gjennom tilkoblingen.
+
+Endret
+- Navn og ikon: fanen i nettleseren og lenker til labforge viser «Labforge» og logoen, ikke bare adressen.
+
 ## 1.3.3 – 2026-12-14
 
 Endret
