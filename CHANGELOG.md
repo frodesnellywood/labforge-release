@@ -10,6 +10,14 @@ Nytt
 Endret
 - Navn og ikon: fanen i nettleseren og lenker til labforge viser «Labforge» og logoen, ikke bare adressen.
 
+## 1.3.4 – 2026-12-20 (beta)
+
+Endret
+- Enklere varsler: alle varsler har samme form, «Hva: tilstand» og én kort setning. Eksempel: «Unifi: svarer ikke» og «Svarer med feil 502.». Når noe virker igjen, står det hvor lenge det var nede, og et trykk på varselet åpner riktig side i labforge.
+
+Rettet
+- Varsler i ntfy: titler med emoji og æøå vises som vanlig tekst, ikke som %E2%9C%85%20….
+
 ## 1.3.3 – 2026-12-14
 
 Endret
