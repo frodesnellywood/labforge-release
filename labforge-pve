@@ -19,7 +19,9 @@ Data disks (read-only): datadisk-usage  (usage of the ZFS mount points of contai
 Frigate (read-only): frigate-status VMID  (camera statistics, storage per camera and error counts from the last 24 h;
   never returns config values or log lines, which contain camera passwords)
 Frigate setup: frigate-config-get VMID (the raw config, WITH camera passwords; the labforge API masks them before the
-  browser sees anything) | frigate-config-save VMID B64 (Frigate validates it, saves and restarts)
+  browser sees anything) | frigate-config-save VMID B64 [ENV_B64] (Frigate validates it, saves and restarts; with
+  ENV_B64, camera passwords as JSON {FRIGATE_...: value}, they are written to .env next to the compose file, the config
+  is validated in a throwaway container first, and Frigate is recreated so it reads them)
 Frigate memory: frigate-mem VMID | frigate-mem-set VMID CACHE_MB SHM_MB  (only the two sizes in the compose file)
 Guest package status (read-only): guest-pkg-status VMID
 Guest patching: guest-upgrade-start VMID [PACKAGE] | guest-upgrade-status VMID [OFFSET] | guest-upgrade VMID [PACKAGE] (synchronous)  (apt upgrade, or only one package, inside a pool guest)
@@ -741,8 +743,9 @@ def frigate_summary(stats, storage, cfg, errors):
         c = as_dict(c)
         st, use = as_dict(as_dict(stats.get('cameras')).get(name)), as_dict(storage.get(name))
         rec = as_dict(c.get('record'))
-        # "retain" up to 0.16, "continuous" from 0.17
-        days = num(as_dict(rec.get('continuous')).get('days'))
+        # "retain" up to 0.16; from 0.17 "continuous" (everything) and "motion", where only motion is continuous 0
+        cont, motion = num(as_dict(rec.get('continuous')).get('days')), num(as_dict(rec.get('motion')).get('days'))
+        days = cont if cont else motion if motion is not None else cont
         if days is None:
             days = num(as_dict(rec.get('retain')).get('days'))
         cameras.append({'name': name, 'enabled': c.get('enabled', True) is not False,
@@ -813,9 +816,11 @@ def frigate_config_get(vmid_s):
     return {'config': text}
 
 
-def frigate_config_save(vmid_s, b64):
+def frigate_config_save(vmid_s, b64, env_b64=None):
     vmid = frigate_guest(vmid_s)
     text = decode_text(b64)
+    if env_b64 is not None:
+        return frigate_config_save_env(vmid, text, decode_env(env_b64))
     inside = ['pct', 'exec', str(vmid), '--', 'docker', 'exec']
     if run(inside + ['frigate', 'cp', '/config/config.yaml', '/config/config.yaml.labforge-bak']).returncode != 0:
         raise Fail('cannot back up the current config')
@@ -829,6 +834,104 @@ def frigate_config_save(vmid_s, b64):
         except (ValueError, AttributeError):
             pass
         raise Fail('frigate rejected the config: ' + redact(str(body))[-600:])
+    return {'saved': True}
+
+
+ENV_KEY_RE = re.compile(r'^FRIGATE_[A-Z0-9_]{1,80}$')
+ENV_FILE_RE = re.compile(r'^[ \t]*env_file:[ \t]*(?:\.?/?\.env|\n[ \t]*-[ \t]*\.?/?\.env)[ \t]*$', re.M)
+ENV_LINE_RE = re.compile(r"""^[ \t]*(FRIGATE_[A-Z0-9_]+)[ \t]*=[ \t]*(?:'([^']*)'|"([^"]*)"|(.*?))[ \t]*$""")
+TMP_RE = re.compile(r'^/tmp/tmp\.[A-Za-z0-9]{6,20}$')
+IMAGE_RE = re.compile(r'^sha256:[0-9a-f]{64}$')
+
+
+def decode_env(b64):
+    """Camera passwords from labforge: only FRIGATE_ names, values that fit in a quoted .env line."""
+    if not re.fullmatch(r'[A-Za-z0-9+/=]{1,20000}', b64):
+        raise Fail('bad data')
+    try:
+        env = json.loads(base64.b64decode(b64, validate=True).decode())
+    except (ValueError, UnicodeDecodeError):
+        raise Fail('bad data')
+    if not isinstance(env, dict) or not 0 < len(env) <= 32:
+        raise Fail('bad data')
+    for k, v in env.items():
+        if not ENV_KEY_RE.fullmatch(k) or not isinstance(v, str) or not 0 < len(v) <= 256 \
+                or any(c in v for c in "\n\r'\0"):
+            raise Fail('a password can not contain line breaks or the character \'')
+    return env
+
+
+def merge_env(text, updates):
+    """The .env text with these variables set (quoted, so compose does not expand them); other lines stay."""
+    lines, seen = text.splitlines(), set()
+    for i, line in enumerate(lines):
+        key = line.split('=', 1)[0].strip()
+        if key in updates:
+            lines[i] = f"{key}='{updates[key]}'"
+            seen.add(key)
+    lines += [f"{k}='{v}'" for k, v in updates.items() if k not in seen]
+    return '\n'.join(lines) + '\n'
+
+
+def plain_env(text):
+    """The FRIGATE_ variables as docker run --env-file wants them: KEY=value, no quotes."""
+    out = []
+    for line in text.splitlines():
+        m = ENV_LINE_RE.fullmatch(line)
+        if m:
+            value = next(g for g in m.groups()[1:] if g is not None)
+            out.append(f'{m.group(1)}={value}')
+    return '\n'.join(out) + '\n'
+
+
+def frigate_config_save_env(vmid, text, updates):
+    """Passwords to .env, config validated with them in a throwaway container, then both written and Frigate recreated."""
+    d, path, compose = read_compose(vmid)
+    if not ENV_FILE_RE.search(compose):
+        raise Fail('the compose file does not load .env: add "env_file: .env" under frigate before passwords can be '
+                   'stored there')
+    g = ['pct', 'exec', str(vmid), '--']
+    r = run(g + ['docker', 'inspect', 'frigate', '--format',
+                 '{{.Image}} {{range .Mounts}}{{if eq .Destination "/config"}}{{.Source}}{{end}}{{end}}'])
+    image, _, cfgdir = r.stdout.strip().partition(' ')
+    if r.returncode != 0 or not IMAGE_RE.fullmatch(image) or not DIR_RE.fullmatch(cfgdir):
+        raise Fail('cannot find the frigate image or its config folder')
+    envp, cfgp = d + '/.env', cfgdir + '/config.yaml'
+    r = run(g + ['cat', envp])
+    old_env = r.stdout if r.returncode == 0 else ''
+    new_env = merge_env(old_env, updates)
+    r = run(g + ['cat', cfgp])
+    if r.returncode != 0:
+        raise Fail('cannot read the current config')
+    old_cfg = r.stdout
+    write = lambda content, to: run(g + ['sh', '-c', 'umask 077 && cat > "$1"', 'sh', to], input=content).returncode == 0
+
+    tmp = run(g + ['mktemp', '-d']).stdout.strip()
+    if not TMP_RE.fullmatch(tmp):
+        raise Fail('cannot make a temporary folder')
+    try:
+        if not (write(text, tmp + '/config.yaml') and write(plain_env(new_env), tmp + '/env')):
+            raise Fail('cannot write the temporary files')
+        v = run(g + ['docker', 'run', '--rm', '--network', 'none', '--env-file', tmp + '/env', '-e', 'PYTHONPATH=/opt/frigate',
+                     '-w', '/opt/frigate', '-v', tmp + ':/config', '--entrypoint', 'python3', image,
+                     '-u', '-m', 'frigate', '--validate-config'], timeout=150)
+        if v.returncode != 0 or 'config file is valid' not in v.stdout:
+            raise Fail('frigate rejected the config: ' + redact(v.stdout + v.stderr)[-600:])
+    finally:
+        run(g + ['rm', '-rf', '--', tmp])
+
+    put_env = lambda content: run(g + ['sh', '-c', 'umask 077 && cat > "$1" && chown --reference="$2" "$1"', 'sh',
+                                       envp, path], input=content).returncode == 0
+    put_cfg = lambda content: run(g + ['sh', '-c', 'cat > "$1"', 'sh', cfgp], input=content).returncode == 0
+    up = lambda: run(g + ['docker', 'compose', '--project-directory', d, 'up', '-d', '--force-recreate', 'frigate'],
+                     timeout=180)
+    if not write(old_cfg, cfgp + '.labforge-bak'):
+        raise Fail('cannot back up the current config')
+    if not (put_env(new_env) and put_cfg(text)) or up().returncode != 0:
+        put_env(old_env)
+        put_cfg(old_cfg)
+        up()
+        raise Fail('frigate did not start with the new config; the old config and .env are restored')
     return {'saved': True}
 
 
@@ -1294,8 +1397,8 @@ def main():
         return frigate_status(argv[1])
     if len(argv) == 2 and argv[0] == 'frigate-config-get':
         return frigate_config_get(argv[1])
-    if len(argv) == 3 and argv[0] == 'frigate-config-save':
-        return frigate_config_save(argv[1], argv[2])
+    if len(argv) in (3, 4) and argv[0] == 'frigate-config-save':
+        return frigate_config_save(*argv[1:])
     if len(argv) == 2 and argv[0] == 'frigate-mem':
         return frigate_mem(argv[1])
     if len(argv) == 4 and argv[0] == 'frigate-mem-set':
