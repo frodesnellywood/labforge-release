@@ -1,6 +1,6 @@
 # Endringslogg
 
-## 1.7.2 – 2026-12-21 (beta)
+## 1.7.2 – 2026-12-21
 
 Endret
 - Nettscanner, enheten vises i et panel: når du trykker på en enhet, åpnes detaljene i et panel til høyre, uten at du må bla ned. Knappene «Jeg har fikset det, sjekk nå», «Godta risikoen» og «Unnta fra skanning» står øverst i panelet, før portene og funnene.
