@@ -1,5 +1,35 @@
 # Endringslogg
 
+## 1.14.1 – 2026-12-22
+
+Nytt
+- Varsel før sertifikater går ut: Helse sier fra når et sertifikat har 21 dager eller mindre igjen. Da har den automatiske fornyingen sviktet.
+- Strømmen i huset på dashbordet: en smarthus-app kan vise strømflyten og elbilen på veggskjermen. Sett `HOUSE_URL` og `HOUSE_KEY` i `.env` for å slå det på; uten dem ser skjermen ut som før.
+- Navn på enhetene under Sikkerhet: enheter på nettet vises med navnet fra UniFi, Proxmox eller Nettscanner, ikke bare IP-adressen. Et trykk åpner enheten i Nettscanner.
+- Gi enheter egne navn: velg enheten i Nettscanner og trykk «Gi navn».
+- Gateway og honeypot kjennes igjen: UniFis honeypot svarer på mange porter med vilje, og vises nå som det den er.
+- Varsel om manglende sikkerhetsoppdateringer: labforge sier fra når en maskin mangler Debians eller Ubuntus pakkekilder. Før så den oppdatert ut selv om den ikke fikk noe.
+
+Endret
+- Strengere sjekk av tjenestene dine: en tjeneste vises nå som nede når adressen ikke svarer, selv om maskinen kjører. Viser den bare standardsiden til nginx eller Apache, regnes det også som nede.
+- Alle apper sjekkes på adressen sin: også apper på domener som ikke er lagt inn i labforge.
+- Ferske funn hver time: labforge henter nå funnene fra Wazuh og sjekker SSH og nginx på nytt hver time. Før ble Wazuh-funnene stående til noen hentet dem for hånd.
+- Alder på funnene: Sikkerhet-fanen viser når det eldste funnet sist ble bekreftet.
+- SSH-funn med rettelse får «Oppdater»-knapp: har Debian eller Ubuntu gitt ut en rettet pakke, kan du oppdatere den med ett trykk, og «Fiks alt» tar den med.
+- Funn sjekkes på nytt etter oppdatering: når en maskin er oppdatert, eller du trykker «Analyser på nytt», leser labforge versjonen som kjører nå. Rettede funn forsvinner med en gang.
+
+Rettet
+- Helse, feil i klartekst: sjekkene viser hva som er galt med ord, ikke feilkoder.
+- Wazuh på maskiner som hadde agenten fra før: agenter som hørte til en tidligere Wazuh, flyttes til den nye når du trykker «Hent nye funn». Før ble de meldt som installert uten å levere noe.
+- Nettscanner, falske sårbarheter i nginx: funnene sjekkes nå mot pakken som er installert, slik SSH alt gjør.
+- Slettede maskiner: funn på maskiner som ikke finnes lenger, hentes ikke lenger fra Wazuh.
+- Apper uten nett etter oppdatering: blir Dockers nettverksregler borte når en maskin oppgraderes, startes Docker på nytt med en gang. Før kunne appene bli stående uten nett.
+- Nettscanner, falske sårbarheter i SSH: på Debian og Ubuntu sjekkes funnene nå mot distribusjonens egne opplysninger. Det som alt er rettet i pakken, forsvinner, og det som ikke har noen rettelse ennå, telles ikke lenger som noe du må fikse.
+
+Må gjøres
+- Oppdater hjelperen på Proxmox: kjør dette som root på Proxmox-serveren: `curl -fsSL https://raw.githubusercontent.com/frodesnellywood/labforge-release/main/labforge-pve -o /usr/local/sbin/labforge-pve && chmod 750 /usr/local/sbin/labforge-pve`
+
+
 ## 1.8.0 – 2026-12-22
 
 Nytt
