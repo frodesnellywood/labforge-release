@@ -185,10 +185,27 @@ def guest_reboot(arg):
     return {'vmid': vmid}
 
 
+# An agent that was here already may belong to a Wazuh that is gone: it is moved to the one that asks.
 AGENT_SCRIPT = r"""set -eu
 export DEBIAN_FRONTEND=noninteractive
 command -v apt-get >/dev/null || { echo "unsupported: needs a Debian/Ubuntu guest"; exit 3; }
-if dpkg -s wazuh-agent >/dev/null 2>&1; then systemctl enable --now wazuh-agent >/dev/null 2>&1 || true; echo already-installed; exit 0; fi
+if dpkg -s wazuh-agent >/dev/null 2>&1; then
+  O=${OSSEC_DIR:-/var/ossec}
+  if grep -q "<address>$WAZUH_MANAGER</address>" "$O/etc/ossec.conf"; then
+    systemctl enable --now wazuh-agent >/dev/null 2>&1 || true; echo already-installed; exit 0
+  fi
+  cp -p "$O/etc/ossec.conf" "$O/etc/ossec.conf.before-move"
+  cp -p "$O/etc/client.keys" "$O/etc/client.keys.before-move" 2>/dev/null || true
+  systemctl stop wazuh-agent || true
+  if ! "$O/bin/agent-auth" -m "$WAZUH_MANAGER" -A "$WAZUH_AGENT_NAME" >/dev/null 2>&1; then
+    cp -p "$O/etc/client.keys.before-move" "$O/etc/client.keys" 2>/dev/null || true
+    systemctl start wazuh-agent || true
+    echo "the new manager did not register the agent"; exit 5
+  fi
+  sed -i.tmp "s|<address>[^<]*</address>|<address>$WAZUH_MANAGER</address>|" "$O/etc/ossec.conf"; rm -f "$O/etc/ossec.conf.tmp"
+  systemctl enable --now wazuh-agent >/dev/null 2>&1
+  echo moved; exit 0
+fi
 apt-get update -qq
 apt-get install -y -qq gnupg curl ca-certificates >/dev/null
 curl -fsS https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --no-default-keyring --keyring gnupg-ring:/usr/share/keyrings/wazuh.gpg --import 2>/dev/null
