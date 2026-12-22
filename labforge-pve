@@ -229,9 +229,30 @@ def install_wazuh_agent(vmid_s, manager, version, name):
     return {'vmid': vmid, 'result': text.splitlines()[-1] if text else 'ok'}
 
 
+# Debian and Ubuntu both name the source of their security updates «...-security».
+SOURCES_SH = r"""security_sources() { apt-cache policy 2>/dev/null | grep -Eq 'o=(Debian|Ubuntu),a=[^,]*-security'; }
+"""
+# An upgrade of nftables empties the whole firewall, also Docker's rules. The containers keep running, look healthy
+# and have no network, until Docker is restarted and writes its rules again.
 UPGRADE_SCRIPT = r"""set -eu
 export DEBIAN_FRONTEND=noninteractive
 command -v apt-get >/dev/null || { echo "unsupported: needs a Debian/Ubuntu guest"; exit 3; }
+""" + SOURCES_SH + r"""docker_rules() { iptables -t nat -S 2>/dev/null | grep -q DOCKER || nft list tables 2>/dev/null | grep -qi docker; }
+RULES=; RUNNING=; EXTRA=
+if systemctl is-active --quiet docker 2>/dev/null && docker_rules; then RULES=1; RUNNING=$(docker ps -q 2>/dev/null || true); fi
+restore_docker() {
+  [ -n "$RULES" ] || return 0
+  RULES=
+  if docker_rules; then return 0; fi
+  echo "== Dockers nettverksregler ble borte. Starter Docker på nytt"
+  systemctl restart docker || true
+  # Containers without a restart policy do not come back by themselves.
+  for c in $RUNNING; do docker start "$c" >/dev/null || echo "Containeren $c startet ikke"; done
+  if ! docker_rules; then echo "Docker fikk ikke nettverksreglene tilbake"; return 4; fi
+  EXTRA="$EXTRA docker-restarted"
+}
+# Also when apt stops half-way.
+trap 'code=$?; trap - EXIT; restore_docker || code=4; exit $code' EXIT
 echo "== Henter pakkelister"
 apt-get update -o Dpkg::Progress-Fancy=0
 echo "== Oppgraderer"
@@ -241,22 +262,27 @@ else
   apt-get upgrade -y -o Dpkg::Options::=--force-confold -o Dpkg::Progress-Fancy=0
 fi
 if systemctl is-active --quiet wazuh-agent 2>/dev/null; then echo "== Starter Wazuh-agenten på nytt for ny inventarskanning"; systemctl restart wazuh-agent || true; fi
-if [ -f /var/run/reboot-required ]; then echo upgraded-reboot-required; else echo upgraded; fi
+restore_docker
+if ! security_sources; then echo "== Maskinen mangler distribusjonens kilde for sikkerhetsoppdateringer"; EXTRA="$EXTRA no-security-sources"; fi
+if [ -f /var/run/reboot-required ]; then echo "upgraded-reboot-required$EXTRA"; else echo "upgraded$EXTRA"; fi
 """
 STATUS_SCRIPT = r"""set -u
 command -v dpkg-query >/dev/null || { echo "== unsupported"; exit 0; }
-if [ -z "$(find /var/lib/apt/lists -maxdepth 1 -type f -mmin -360 2>/dev/null | head -1)" ]; then apt-get update -qq >/dev/null 2>&1 || true; fi
+""" + SOURCES_SH + r"""if [ -z "$(find /var/lib/apt/lists -maxdepth 1 -type f -mmin -360 2>/dev/null | head -1)" ]; then apt-get update -qq >/dev/null 2>&1 || true; fi
 echo "== installed"
 dpkg-query -W -f='${Package}\t${Version}\n'
 echo "== upgradable"
 apt list --upgradable 2>/dev/null | tail -n +2 | awk '{print $1"\t"$2}'
 echo "== reboot"
 if [ -f /var/run/reboot-required ]; then echo yes; else echo no; fi
+echo "== security-sources"
+if security_sources; then echo yes; else echo no; fi
 """
 
 
 def parse_pkg_status(text):
-    sec, out = None, {'installed': {}, 'upgradable': {}, 'reboot': False, 'unsupported': False}
+    sec, out = None, {'installed': {}, 'upgradable': {}, 'reboot': False, 'unsupported': False,
+                'securitySources': None}
     for line in text.splitlines():
         if line.startswith('== '):
             sec = line[3:].strip()
@@ -268,6 +294,8 @@ def parse_pkg_status(text):
             out[sec][name.split('/')[0].split(':')[0] if sec == 'upgradable' else name] = ver.strip()
         elif sec == 'reboot':
             out['reboot'] = line.strip() == 'yes'
+        elif sec == 'security-sources':
+            out['securitySources'] = line.strip() == 'yes'
     return out
 
 
