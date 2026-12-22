@@ -1,5 +1,14 @@
 # Endringslogg
 
+## 1.8.0 – 2026-12-22
+
+Nytt
+- E-post i appene dine: på siden til en app trykker du «Koble til e-post», så får appen sin egen nøkkel og variablene den trenger for å sende. Virker for Node- og Python-apper, både med HTTP og SMTP.
+
+Endret
+- Miljøvariabler kan leses: du ser verdien mens du skriver den og etter at den er lagret. Huk av for SECURE på passord og nøkler, så skjules verdien for godt.
+- Miljøvariabler fra før: de er skjult til en administrator trykker «Vis» på dem.
+
 ## 1.7.2 – 2026-12-21
 
 Endret
