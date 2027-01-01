@@ -1,5 +1,49 @@
 # Endringslogg
 
+## 1.18.4 – 2027-01-01 (beta)
+
+Må gjøres
+- Oppdater hjelpeprogrammet på proxyen: uten det virker ikke domenelisten fra Domeneshop, innstramming av DMARC der og ruter med alle underadresser. Resten virker som før.
+- Gi labforge lov til å lage avsendere: last ned skriptet på siden Microsoft 365 og kjør det én gang. Avsenderne du har, virker også uten.
+- Vil du teste sikkerheten i Microsoft 365: slå på Maester under Plattform, og trykk «Gi tilgang» under Microsoft 365 → Maester.
+
+Nytt
+- Sikkerheten i Microsoft 365: Maester tester innstillingene hver natt og viser hva som bør rettes
+- Kart og fremdrift for Microsoft 365: Se hvor funnene er og hvor alvorlige de er, om det blir bedre fra skanning til skanning, og hva som er rettet
+- Varsel om svakere sikkerhet: Du får beskjed når en alvorlig test som besto før, feiler
+- Status på én side: Se hva du bør gjøre noe med, fra både helse og sikkerhet, med knapper som fikser det
+- Demp en sjekk: Slå av varsler for noe du vet om i en dag, uke eller måned
+- Stram inn DMARC fra Domener: Velg søppelpost eller avvis for falske meldinger i ditt navn, og se først hvem andre som sender for domenet
+- Domener fra registraren: Velg Domeneshop eller DigitalOcean, så hentes domenene du har der, og du tar dem i bruk med ett trykk
+- Alle underadresser i én rute: Huk av når du lager ruten, så svarer appen også på kunde.dittdomene.no og alle andre navn under domenet, med ett felles sertifikat
+- Legg til avsendere av e-post: Skriv adressen, så lager labforge postboksen i Microsoft 365, retter DNS og slår på signering
+- Koble en app hos DigitalOcean til e-post: Velg appen og avsenderen, så legger labforge inn nøkkelen og adressen selv
+- Rediger tjenester som sender e-post: Bytt navn, avsender og døgngrense uten å lage ny nøkkel
+- Slett serveradresser du ikke trenger: Posten i DNS fjernes også når den ligger hos DigitalOcean
+- Synology under Integrasjoner: Se volumer, disker, pakker og ventende DSM-oppdateringer på NAS-en
+- Forgejo i galleriet: En kopi av alle repoene dine på GitHub hjemme, som holdes oppdatert og kan brukes når internett er nede
+- OffARO Server i galleriet: Del hendelser, posisjoner og logg mellom flere som bruker OffARO-appen for radioamatører
+- Ny mal for apper: Velg «App» når du lager en ny app, så er passkey, Claude-tilkobling, meny, lagring og iPhone-støtte på plass fra start
+- Appstandard: Se under Systemer hvilke av appene dine som har passkey, Claude-tilkobling, iPhone-støtte, felles meny og resten på plass
+- Byggesiden følger reglene til appen: Claude leser CLAUDE.md i kodelageret før den endrer noe
+
+Endret
+- Enklere meny: Fem punkter i stedet for ni, og alle får plass nederst på telefonen
+- Tilkoblede tjenester i menyen: UniFi, Cisco, Synology, DigitalOcean og Microsoft 365 står under «Tilkoblet» når de er koblet til
+- Navnet ditt i menyen: Navnet og initialene dine står nederst, og øverst til høyre på telefonen
+- Alt du kjører på én side: Apper, tjenester og servere er samlet under Systemer, gruppert og med hvert sitt ikon
+- Kortere forside: Det som haster og appene dine står først, og ressurser og aktivitet ligger i egne felt du kan åpne
+- Roligere sider for Helse og Sikkerhet: Maskiner uten noe å gjøre er slått sammen, og resten av verktøyene ligger under «Mer»
+- Storskjermene har samme utseende som resten: Ikonmeny til venstre, klokken nederst og mer plass til innholdet
+- E-post heter nå Microsoft 365: Tjenestene står under avsenderen de bruker, siste sendinger står ved siden av, og alt legges til og redigeres i egne vinduer
+- Én felles serveradresse for e-post: Tjenester bruker samme adresse uansett hvilket domene de sender fra
+- Enklere å endre nettverksruter: Trykk på en rute under Nettverk for å endre tillatte IP-adresser, tilgang, mål og opplastingsgrense
+- Ny app: Node, Python og statisk side ligger under «Avansert», siden de ikke følger appstandarden
+
+Rettet
+- Fjerne en enhet som er borte: En sjekk som feiler, har nå en knapp til ruten, og sjekken forsvinner straks ruten er fjernet
+- Skann fra en server: «Skann» åpner skanningen med adressen fylt ut
+
 ## 1.14.1 – 2026-12-22
 
 Nytt
