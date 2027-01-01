@@ -39,6 +39,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 
 POOL = 'labforge'
 
@@ -270,6 +271,8 @@ restore_docker() {
 }
 # Also when apt stops half-way.
 trap 'code=$?; trap - EXIT; restore_docker || code=4; exit $code' EXIT
+# Finishes an upgrade that was cut off earlier; without that apt refuses everything.
+dpkg --force-confold --configure -a
 echo "== Henter pakkelister"
 apt-get update -o Dpkg::Progress-Fancy=0
 echo "== Oppgraderer"
@@ -340,6 +343,63 @@ def guest_pkg_status(vmid_s):
 
 PKG_RE = re.compile(r'^[a-z0-9][a-z0-9+.\-]{0,99}$')
 
+# In a VM the upgrade runs as a unit of its own. Run through the guest agent it dies half-way when the agent
+# itself is upgraded, and leaves packages that are not set up.
+VM_UNIT = 'labforge-upgrade'
+VM_LOG = '/var/log/labforge-upgrade.log'
+VM_START = r"""set -eu
+if systemctl is-active --quiet __UNIT__; then echo "an upgrade is already running on this guest" >&2; exit 9; fi
+umask 077
+printf '%s' "$LF_SCRIPT" | base64 -d > /root/.labforge-upgrade.sh
+: > __LOG__
+systemd-run --unit=__UNIT__ --collect --setenv=UPGRADE_PKG="$UPGRADE_PKG" \
+  --property=StandardOutput=append:__LOG__ --property=StandardError=append:__LOG__ \
+  bash -c 'bash /root/.labforge-upgrade.sh; echo "LF_DONE=$?"; rm -f /root/.labforge-upgrade.sh'
+""".replace('__UNIT__', VM_UNIT).replace('__LOG__', VM_LOG)
+# The state is read before the log, so a unit that ends in between is not taken for one that was cut off.
+VM_POLL = r"""if systemctl is-active --quiet __UNIT__; then echo active; else echo ended; fi
+tail -c +$((LF_OFFSET + 1)) __LOG__ | head -c 200000 | base64 -w0""".replace('__UNIT__', VM_UNIT).replace('__LOG__', VM_LOG)
+
+
+def agent_exec(vmid, env, script, timeout):
+    """Runs a script through the guest agent: (exit code, stdout, stderr), or None when the agent does not answer."""
+    try:
+        r = run(['qm', 'guest', 'exec', str(vmid), '--timeout', str(timeout), '--', 'env'] + env + ['bash', '-c', script],
+                timeout=timeout + 30)
+        j = json.loads(r.stdout) if r.returncode == 0 else {}
+    except (subprocess.TimeoutExpired, ValueError):
+        return None
+    return (j['exitcode'], j.get('out-data', ''), j.get('err-data', '')) if 'exitcode' in j else None
+
+
+def vm_upgrade(vmid, pkg, limit=1500, wait=3):
+    """Starts the upgrade in a VM and follows its log, also while the agent is away: (exit code, output)."""
+    # As base64: one letter outside ASCII in a command makes the guest agent hang until it is restarted.
+    script = base64.b64encode(UPGRADE_SCRIPT.encode()).decode()
+    r = agent_exec(vmid, [f'UPGRADE_PKG={pkg}', f'LF_SCRIPT={script}'], VM_START, 60)
+    if r is None:
+        raise Fail('guest agent not available')
+    if r[0] != 0:
+        raise Fail('could not start upgrade: ' + (r[2] or r[1]).strip()[-200:])
+    data, end = b'', time.monotonic() + limit
+    while time.monotonic() < end:
+        time.sleep(wait)
+        r = agent_exec(vmid, [f'LF_OFFSET={len(data)}'], VM_POLL, 30)
+        if r is None or r[0] != 0:
+            continue
+        state, _, chunk = r[1].partition('\n')
+        new = base64.b64decode(chunk)
+        data += new
+        if new and os.environ.get('LF_TYPE'):  # started as a logged unit: show the progress there
+            sys.stderr.write(new.decode('utf-8', 'replace'))
+            sys.stderr.flush()
+        m = re.search(rb'^LF_DONE=(\d+)\s*$', data, re.M)
+        if m:
+            return int(m.group(1)), data[:m.start()].decode('utf-8', 'replace').strip()
+        if state == 'ended' and not new:
+            raise Fail('the upgrade was cut off inside the guest')
+    raise Fail('the upgrade took too long; it is still running in the guest')
+
 
 def guest_upgrade(vmid_s, pkg=''):
     vmid = parse_vmid(vmid_s)
@@ -355,11 +415,7 @@ def guest_upgrade(vmid_s, pkg=''):
         r = run(['pct', 'exec', str(vmid), '--'] + env + ['bash', '-c', UPGRADE_SCRIPT], timeout=1500)
         code, text = r.returncode, (r.stdout.strip() or r.stderr.strip())
     else:
-        r = run(['qm', 'guest', 'exec', str(vmid), '--timeout', '1500', '--'] + env + ['bash', '-c', UPGRADE_SCRIPT], timeout=1530)
-        if r.returncode != 0:
-            raise Fail('guest agent not available: ' + (r.stderr or r.stdout).strip()[-150:])
-        j = json.loads(r.stdout or '{}')
-        code, text = j.get('exitcode', 1), (j.get('out-data', '') + j.get('err-data', '')).strip()
+        code, text = vm_upgrade(vmid, pkg)
     if code != 0:
         raise Fail(f'upgrade failed ({code}): ' + text[-200:])
     return {'vmid': vmid, 'result': text.splitlines()[-1] if text else 'ok'}
