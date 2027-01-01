@@ -1,6 +1,6 @@
 # Endringslogg
 
-## 1.18.4 – 2027-01-01 (beta)
+## 1.18.4 – 2027-01-01
 
 Må gjøres
 - Oppdater hjelpeprogrammet på proxyen: uten det virker ikke domenelisten fra Domeneshop, innstramming av DMARC der og ruter med alle underadresser. Resten virker som før.
